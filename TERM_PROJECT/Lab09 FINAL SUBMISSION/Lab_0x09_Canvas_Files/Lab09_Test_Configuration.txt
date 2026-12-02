@@ -1,0 +1,805 @@
+LAB 0x09 TEST CONFIGURATION AND RUN RECORD
+
+Logan Ribarich and Arina Vetrova, ME 4305 Section 01. Final data: December 2, 2026.
+
+The Week 1 baseline is included at both speeds. The figures compare the tracking check
+with encoder P (Step 4), observer P (Step 5), and observer PI (Step 6).
+
+REPRODUCING THE TEST
+Keep the tested project folder for running the collector. For a fresh checkout, put the
+nine board sources and a copy of the JSON block labeled FIRMWARE BUILD MANIFEST (saved
+as lab09_build.json) in firmware/. Restore reference/step1, reference/step4, reference/step5
+using the CSV names and configuration blocks below, plus the two Week 1 baseline PNGs
+in reference/step1. Preserve the original filenames. The separately submitted 10 ms
+live script opens beside the class-provided lab09_observer_controller.sltx template.
+
+The tested board provided course cotask; no separate cotask source was archived. The
+serial boot reported MicroPython ff2ed49367-dirty on 2026-07-09, NUCLEO-L476RG with STM32L476RG.
+Keep that course scheduler and use the same wiring. Copy the board .py files to the
+board drive root for a new installation. The PC needs pyserial and matplotlib.
+The observer matrices are Design A in observer.py. Start with both wheels raised, close
+PuTTY and run the command below from the project folder. The collector prompts the
+operator to verify motion and stopping before the floor runs. Ctrl-C ends collection. The
+controller stays disabled until a trial is started and turns off at the run deadline.
+
+python3 romi_lab09_timing_review.py --kp 2 --ki 0.027 --battery 7.65 --timing-review
+
+FIRMWARE BUILD MANIFEST (firmware/lab09_build.json)
+
+{
+  "build": "lab09-step6-10ms-observer-pi",
+  "parent": "lab09-step5-10ms-observer-p",
+  "controller": "PI",
+  "controller_feedback": "observer",
+  "observer_design": "A",
+  "observer_source": "observer.py: Ao, Bo, Co, Do",
+  "motor_period_ms": 10,
+  "observer_period_ms": 10,
+  "counts_per_rev": 1440,
+  "firmware_voltage_limits_V": [-6, 6],
+  "initial_kp_V_per_rad_s": [2, 2],
+  "initial_ki_per_sample_V_per_rad_s": [0.027, 0.027],
+  "integral_convention": "sum of per-sample errors, no dt multiplication",
+  "reference_battery_V": 7.65
+}
+
+STEP 1 ARCHIVED BASELINE (reference/step1/baseline_config.json)
+
+{
+  "build": "83227f61eaa85767",
+  "arguments": {
+    "port": "/dev/cu.usbmodem205D32904E332",
+    "firmware": "romi_lab09_firmware",
+    "motor": "left",
+    "low": 2,
+    "high": 12,
+    "kp_left": 2.0,
+    "kp_right": 2.0,
+    "battery": 7.65,
+    "vmin": -6,
+    "vmax": 6,
+    "duration": 1.5,
+    "tune": false
+  },
+  "conditions": {
+    "run_type": "baseline",
+    "surface": "lab track surface, clear straight section",
+    "loading": "Romi only; no added weight; connected USB cable with slack",
+    "battery_condition": "meter reading supplied before tests; not monitored while moving",
+    "battery_measured_V": 7.65,
+    "teammates": [
+      "Logan Ribarich",
+      "Arina Vetrova"
+    ],
+    "teammate_confirmations": "both operators confirmed in this run",
+    "controller_tuning": "P controller; gains saved in firmware settings"
+  },
+  "source_sha256": {
+    "BNO055.py": "1b9d8a24f889a613e0592c86dbecfa7bba01cb8b611dca9572510b89acb14c64",
+    "ClosedLoop.py": "fe8e49d50782e58382465ec3758803076c597225cd2596ab53ab37234caacdf5",
+    "EncoderDriver.py": "afea1fdc169b0fdd68d78b3843869c3eab5fabc4fcbbac37e0fb454070234328",
+    "IMU_calibration.py": "00a870aa1734645d68a4bbfb0a4c719efacbccc28b499e5627f487e7e8ef36e0",
+    "MotorDriver.py": "403a74c0dc24f524bd62b34f22022d4c6c21a77df87a76d1414e305ef937e947",
+    "MultiChar.py": "52700c01b020442e8233a53d0c77d49aa3e3cbaec91a851c8bd83f321b992b09",
+    "READ_FIRST.txt": "e7094034c9b0652b813ea9a83a7cfe7157cf4f2d0f2a5528a3768fb5e3df57b5",
+    "START_HERE.txt": "2497878a25c4fb0ad82cd498d45a247d2e4f894bd109f186640b1faaa3cdb637",
+    "boot.py": "422b462bbf700ec66cf1c8ef2e59c0df9757daecdb11015ce034bcec6bf7b691",
+    "imu_calibration.json": "616d723984ccccf4f2ebaa423cbe70c3d4dd6b2137ba51838bc74124dfabe74c",
+    "lab09_build.json": "f73da7df056e43ec70c95c84601b80ed7b5b1f12fa06d98e2fd7deb2a426333c",
+    "line_calibration.json": "73d88dfd5d3450e1994ac93f81eab0c509d14d39244797cfe3bd312d8f401b0b",
+    "line_calibration.py": "3b8c836717fdb860a7ace29c3e379517bd1b0a9457d8c04cc089aa5454bd5ee7",
+    "line_sensor.py": "52fbfe6360655f80a4666f19b976ede8e77ae1f668c5d2e14c1fcf297a95953e",
+    "main.py": "ad225ba46944407c0c8d0eeb41971e9e63a955f27b8a85d0798dc5a92ac7493d",
+    "pin_check.py": "e35217394e56fb4110b238e30960f6bffefa2b44f747ede4c97848ffe58fb712",
+    "quick_adc_check.py": "88965442afa0c409f3a4c2232cf27defc5d4ece64e6b540adda5ed91694a2bc0",
+    "sensor_bar_graph.py": "5fa7d9e7c740d1eedafd688c80f52832d0856ca11e746d7ae531312312c0a56e",
+    "taskIMU.py": "e9bc6d5d252a344a5358faecfe438bf63fb81fcc6bba078cfe99a261bf5312ba",
+    "taskbaseline.py": "11608032718ebc5772b239234f48389e64e1e5db10936c652c5709ed56362f09",
+    "taskline.py": "88411e47fd5887887e4cfafa7569e29b43f5ac7634e24e02cf574fa9224005b1",
+    "taskmotor.py": "46bdabbd47808b76f52e3a8505659ca4c3b2e46f8e4d8287633e67b003eb80ce",
+    "taskuser.py": "d2791f3455d1149cad01bcba7531c236535719e67e6168d49cdd09bc4bcd030e"
+  },
+  "missing_source_files": [
+    "cotask.py"
+  ],
+  "complete": true,
+  "completed_speeds": [
+    2,
+    12
+  ],
+  "raised_checks": [
+    {
+      "motor": "left",
+      "speed": 5,
+      "result": "operator and encoder confirmed"
+    },
+    {
+      "motor": "left",
+      "speed": -5,
+      "result": "operator and encoder confirmed"
+    },
+    {
+      "motor": "right",
+      "speed": 5,
+      "result": "operator and encoder confirmed"
+    },
+    {
+      "motor": "right",
+      "speed": -5,
+      "result": "operator and encoder confirmed"
+    }
+  ],
+  "operator_stop_check": "operator-confirmed"
+}
+
+STEP 4 ORIGINAL FEEDBACK (reference/step4/step4_config.json)
+
+{
+  "build": "lab09-step4-10ms-gc1",
+  "arguments": {
+    "port": "/dev/cu.usbmodem205D32904E332",
+    "firmware": "/Users/loganribarich/Desktop/4305 Lab0x09/Lab09_Step4_Ready/firmware",
+    "motor": "left",
+    "low": 2,
+    "high": 12,
+    "kp_left": 2,
+    "kp_right": 2,
+    "battery": 7.65,
+    "vmin": -6,
+    "vmax": 6,
+    "duration": 1.5,
+    "bench_only": false,
+    "attach": false
+  },
+  "conditions": {
+    "run_type": "step4_original_feedback",
+    "surface": "lab track surface, clear straight section",
+    "loading": "Romi only; no added weight; connected USB cable with slack",
+    "battery_condition": "meter reading supplied before tests; not monitored while moving",
+    "battery_measured_V": 7.65,
+    "teammates": [
+      "Logan Ribarich",
+      "Arina Vetrova"
+    ],
+    "teammate_confirmations": "startup procedure recorded in Step 1 baseline",
+    "controller_tuning": "original P feedback, Kp=2 per wheel; observers monitor only"
+  },
+  "source_sha256": {
+    "ClosedLoop.py": "fe8e49d50782e58382465ec3758803076c597225cd2596ab53ab37234caacdf5",
+    "EncoderDriver.py": "afea1fdc169b0fdd68d78b3843869c3eab5fabc4fcbbac37e0fb454070234328",
+    "MotorDriver.py": "403a74c0dc24f524bd62b34f22022d4c6c21a77df87a76d1414e305ef937e947",
+    "boot.py": "422b462bbf700ec66cf1c8ef2e59c0df9757daecdb11015ce034bcec6bf7b691",
+    "lab09_build.json": "a499d28e08344e609e2cd5664e71e8af4f89a06e0afb942bca8bb91f06df19e9",
+    "main.py": "3749471b2f3b12902d2bea428df90681b4e4ea2a076f11a6ff25c5dae47dda64",
+    "observer.py": "4b8f977dd9b5b89ca12f12fb2129bb53e5ddf153607e5a15ca406fffd99e9bb0",
+    "taskbaseline.py": "250b54d2a791a5a2c7722675fd9e0cb2206bfe25080692aceae75e3469afc1c8",
+    "taskmotor.py": "d3648e7bd3a0828e7d97c11214f9a1a73ecf35c2008436d93b03811dd7d1f9d4"
+  },
+  "missing_source_files": [
+    "cotask.py"
+  ],
+  "complete": true,
+  "completed_speeds": [
+    2,
+    12
+  ],
+  "tracking_runs": [
+    {
+      "setpoint_rad_s": 2,
+      "timing_left": {
+        "samples": 201,
+        "max_gap_us": 10983,
+        "mean_gap_us": 9993.255,
+        "max_exec_us": 5544
+      },
+      "timing_right": {
+        "samples": 200,
+        "max_gap_us": 14325,
+        "mean_gap_us": 9995.85,
+        "max_exec_us": 5891
+      },
+      "summary": {
+        "rest_original_peak_rad_s": 0.0,
+        "rest_estimate_peak_rad_s": 0.0,
+        "late_original_mean_rad_s": 1.4836714199999996,
+        "late_estimate_mean_rad_s": 1.6223022600000006,
+        "late_signs_match_setpoint": true
+      },
+      "review_issues": [],
+      "scheduled_gc": {
+        "max_pause_us": 0,
+        "runs": 0
+      }
+    },
+    {
+      "setpoint_rad_s": 12,
+      "timing_left": {
+        "samples": 201,
+        "max_gap_us": 10919,
+        "mean_gap_us": 9992.995,
+        "max_exec_us": 5517
+      },
+      "timing_right": {
+        "samples": 200,
+        "max_gap_us": 13934,
+        "mean_gap_us": 9995.593,
+        "max_exec_us": 5859
+      },
+      "summary": {
+        "rest_original_peak_rad_s": 0.0,
+        "rest_estimate_peak_rad_s": 0.0,
+        "late_original_mean_rad_s": 9.864487019607845,
+        "late_estimate_mean_rad_s": 10.15911288235294,
+        "late_signs_match_setpoint": true
+      },
+      "review_issues": [],
+      "scheduled_gc": {
+        "max_pause_us": 0,
+        "runs": 0
+      }
+    }
+  ],
+  "raised_checks": [
+    {
+      "motor": "left",
+      "speed": 5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": 4.139380771428571,
+      "estimated_mean_rad_s": 4.381162142857143
+    },
+    {
+      "motor": "left",
+      "speed": -5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": -4.152521228571428,
+      "estimated_mean_rad_s": -4.384252828571428
+    },
+    {
+      "motor": "right",
+      "speed": 5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": 4.1272914571428565,
+      "estimated_mean_rad_s": 4.394699028571429
+    },
+    {
+      "motor": "right",
+      "speed": -5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": -4.11293722857143,
+      "estimated_mean_rad_s": -4.393006857142858
+    }
+  ],
+  "operator_stop_check": "operator-confirmed"
+}
+
+STEP 5 OBSERVER FEEDBACK (reference/step5/step5_config.json)
+
+{
+  "build": "lab09-step5-10ms-observer-p",
+  "arguments": {
+    "port": "/dev/cu.usbmodem205D32904E332",
+    "firmware": "/Users/loganribarich/Desktop/4305 Lab0x09/Lab09_Step5/firmware",
+    "motor": "left",
+    "low": 2,
+    "high": 12,
+    "kp_left": 2,
+    "kp_right": 2,
+    "battery": 7.65,
+    "vmin": -6,
+    "vmax": 6,
+    "duration": 1.5,
+    "bench_only": false,
+    "attach": false
+  },
+  "conditions": {
+    "run_type": "step5_observer_feedback",
+    "surface": "lab track surface, clear straight section",
+    "loading": "Romi only; no added weight; connected USB cable with slack",
+    "battery_condition": "meter reading supplied before tests; not monitored while moving",
+    "battery_measured_V": 7.65,
+    "teammates": [
+      "Logan Ribarich",
+      "Arina Vetrova"
+    ],
+    "teammate_confirmations": "startup procedure recorded in Step 1 baseline",
+    "controller_tuning": "observer velocity feedback, original P law and Kp=2 per wheel"
+  },
+  "source_sha256": {
+    "ClosedLoop.py": "fe8e49d50782e58382465ec3758803076c597225cd2596ab53ab37234caacdf5",
+    "EncoderDriver.py": "afea1fdc169b0fdd68d78b3843869c3eab5fabc4fcbbac37e0fb454070234328",
+    "MotorDriver.py": "403a74c0dc24f524bd62b34f22022d4c6c21a77df87a76d1414e305ef937e947",
+    "boot.py": "422b462bbf700ec66cf1c8ef2e59c0df9757daecdb11015ce034bcec6bf7b691",
+    "lab09_build.json": "f7bfb01fecf12ab00aef904368bb49c536b047f6e59385298907975a0211e202",
+    "main.py": "3749471b2f3b12902d2bea428df90681b4e4ea2a076f11a6ff25c5dae47dda64",
+    "observer.py": "4b8f977dd9b5b89ca12f12fb2129bb53e5ddf153607e5a15ca406fffd99e9bb0",
+    "taskbaseline.py": "182fab0538dc95c76f2320ea7174a7b4279608715c8d8009a6b9041b9f221fe5",
+    "taskmotor.py": "5a2d612608e4bd5e5eb610b12bdd26d536d1ce005aa6f83fcc571ac350c2c6c6"
+  },
+  "missing_source_files": [
+    "cotask.py"
+  ],
+  "complete": true,
+  "completed_speeds": [
+    2,
+    12
+  ],
+  "tracking_runs": [
+    {
+      "setpoint_rad_s": 2,
+      "timing_left": {
+        "samples": 200,
+        "max_gap_us": 10910,
+        "mean_gap_us": 9993.543,
+        "max_exec_us": 5515
+      },
+      "timing_right": {
+        "samples": 200,
+        "max_gap_us": 14297,
+        "mean_gap_us": 9996.131,
+        "max_exec_us": 5859
+      },
+      "summary": {
+        "rest_original_peak_rad_s": 0.0,
+        "rest_estimate_peak_rad_s": 0.0,
+        "late_original_mean_rad_s": 1.3701234200000005,
+        "late_estimate_mean_rad_s": 1.4927898199999998,
+        "late_signs_match_setpoint": true
+      },
+      "review_issues": [],
+      "scheduled_gc": {
+        "max_pause_us": 0,
+        "runs": 0
+      },
+      "comparison": {
+        "plot": "step5_vs_step4_left_2rad_s.png",
+        "reference_file": "step4_original_feedback_left_2rad_s.csv",
+        "reference_build": "lab09-step4-10ms-gc1",
+        "step4_original_feedback": {
+          "mean_encoder_rad_s": 1.48367142,
+          "encoder_std_rad_s": 0.33747795188836205,
+          "setpoint_minus_mean_encoder_rad_s": 0.5163285799999999,
+          "mean_voltage_V": 1.0098,
+          "voltage_std_V": 0.6716334044700278,
+          "battery_reference_V": 7.65
+        },
+        "step5_observer_feedback": {
+          "mean_encoder_rad_s": 1.37012342,
+          "encoder_std_rad_s": 0.1920716920431629,
+          "setpoint_minus_mean_encoder_rad_s": 0.6298765799999999,
+          "mean_voltage_V": 0.97614,
+          "voltage_std_V": 0.03918712033308903,
+          "battery_reference_V": 7.65
+        }
+      }
+    },
+    {
+      "setpoint_rad_s": 12,
+      "timing_left": {
+        "samples": 200,
+        "max_gap_us": 14164,
+        "mean_gap_us": 9994.487,
+        "max_exec_us": 5513
+      },
+      "timing_right": {
+        "samples": 200,
+        "max_gap_us": 14197,
+        "mean_gap_us": 9997.08,
+        "max_exec_us": 5854
+      },
+      "summary": {
+        "rest_original_peak_rad_s": 0.0,
+        "rest_estimate_peak_rad_s": 0.0,
+        "late_original_mean_rad_s": 9.580309640000003,
+        "late_estimate_mean_rad_s": 9.878045240000002,
+        "late_signs_match_setpoint": true
+      },
+      "review_issues": [],
+      "scheduled_gc": {
+        "max_pause_us": 0,
+        "runs": 0
+      },
+      "comparison": {
+        "plot": "step5_vs_step4_left_12rad_s.png",
+        "reference_file": "step4_original_feedback_left_12rad_s.csv",
+        "reference_build": "lab09-step4-10ms-gc1",
+        "step4_original_feedback": {
+          "mean_encoder_rad_s": 9.864487019607843,
+          "encoder_std_rad_s": 0.2765630047826558,
+          "setpoint_minus_mean_encoder_rad_s": 2.135512980392157,
+          "mean_voltage_V": 4.242,
+          "voltage_std_V": 0.5506736783250131,
+          "battery_reference_V": 7.65
+        },
+        "step5_observer_feedback": {
+          "mean_encoder_rad_s": 9.58030964,
+          "encoder_std_rad_s": 0.22545407743420912,
+          "setpoint_minus_mean_encoder_rad_s": 2.4196903600000006,
+          "mean_voltage_V": 4.19985,
+          "voltage_std_V": 0.10953133113406403,
+          "battery_reference_V": 7.65
+        }
+      }
+    }
+  ],
+  "step4_reference_sha256": {
+    "step4_original_feedback_left_2rad_s.csv": "c98fdc0b109a0c0971aebcce81c90a1cb028ceada7c243b88d05aa138977f671",
+    "step4_original_feedback_left_12rad_s.csv": "4b300d6a027dd5de9a93d13d78f4d0ccf94143f8bddb76e2d2dc4332e5078d07"
+  },
+  "startup_check": "operator-confirmed",
+  "raised_checks": [
+    {
+      "motor": "left",
+      "speed": 5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": 3.889506257142856,
+      "estimated_mean_rad_s": 4.1442055714285715
+    },
+    {
+      "motor": "left",
+      "speed": -5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": -3.876923285714286,
+      "estimated_mean_rad_s": -4.138864942857143
+    },
+    {
+      "motor": "right",
+      "speed": 5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": 3.7951202857142836,
+      "estimated_mean_rad_s": 4.100274628571428
+    },
+    {
+      "motor": "right",
+      "speed": -5,
+      "result": "operator and both signals confirmed",
+      "original_mean_rad_s": -3.778175771428572,
+      "estimated_mean_rad_s": -4.0983047428571435
+    }
+  ],
+  "operator_stop_check": "operator-confirmed",
+  "combined_timing": {
+    "left": {
+      "samples": 201,
+      "max_gap_us": 10940,
+      "mean_gap_us": 9992.045,
+      "max_exec_us": 5539
+    },
+    "right": {
+      "samples": 200,
+      "max_gap_us": 14322,
+      "mean_gap_us": 9994.633,
+      "max_exec_us": 5890
+    }
+  },
+  "scheduled_gc": {
+    "max_pause_us": 0,
+    "runs": 0
+  },
+  "bench_timing_issues": []
+}
+
+STEP 6 FINAL CONFIGURATION AND CHECKS
+
+{
+  "build": "lab09-step6-10ms-observer-pi",
+  "complete": true,
+  "port": "/dev/cu.usbmodem205D32904E332",
+  "mode": "bench and loaded comparison",
+  "conditions": {
+    "surface": "lab track surface, clear straight section",
+    "loading": "Romi only; no added weight; connected USB cable with slack",
+    "battery_reference_V": 7.65,
+    "battery_reference_source": "earlier measured reference, 7.65 V",
+    "reference_battery_V": 7.65,
+    "controller_tuning": "Step 5 Kp retained; initial Ki from 2.7 V/rad times 0.010 s",
+    "team": [
+      "Logan Ribarich",
+      "Arina Vetrova"
+    ]
+  },
+  "configured_gains": {
+    "kp_each": 2.0,
+    "ki_each_per_sample": 0.027
+  },
+  "raised_checks": [
+    {
+      "motor": "left",
+      "speed": 5,
+      "encoder_rad_s": 4.169510657142857,
+      "observer_rad_s": 4.4710851428571425
+    },
+    {
+      "motor": "left",
+      "speed": -5,
+      "encoder_rad_s": -4.165584628571429,
+      "observer_rad_s": -4.459137314285714
+    },
+    {
+      "motor": "right",
+      "speed": 5,
+      "encoder_rad_s": 4.1134892,
+      "observer_rad_s": 4.440984742857143
+    },
+    {
+      "motor": "right",
+      "speed": -5,
+      "encoder_rad_s": -4.0755826285714285,
+      "observer_rad_s": -4.442823228571428
+    }
+  ],
+  "timing_trials": [
+    {
+      "name": "Raised both-wheel run",
+      "timing": {
+        "left": {
+          "gaps_over_11ms": 10,
+          "gaps_at_least_15ms": 0,
+          "mean_gap_us": 9959.45,
+          "max_exec_us": 9717,
+          "samples": 201,
+          "max_gap_us": 13738
+        },
+        "right": {
+          "gaps_over_11ms": 10,
+          "gaps_at_least_15ms": 8,
+          "mean_gap_us": 9963.41,
+          "max_exec_us": 9022,
+          "samples": 201,
+          "max_gap_us": 18005
+        },
+        "selected_csv_max_gap_us": 13738
+      },
+      "jitter": [
+        "left wheel had 10 gaps over 11 ms (max 13.738 ms)",
+        "right wheel had 10 gaps over 11 ms (max 18.005 ms)"
+      ],
+      "blockers": [],
+      "repeat_warnings": [
+        "right wheel had 8 intervals of 15\u201320 ms (max 18.005 ms)"
+      ],
+      "threshold_note": "Collector review criteria, not a published grading threshold",
+      "profile": "bench_scheduler_profile.txt",
+      "profile_review": []
+    },
+    {
+      "name": "Loaded 2 rad/s",
+      "timing": {
+        "left": {
+          "gaps_over_11ms": 10,
+          "gaps_at_least_15ms": 2,
+          "mean_gap_us": 9971.075,
+          "max_exec_us": 9666,
+          "samples": 201,
+          "max_gap_us": 17869
+        },
+        "right": {
+          "gaps_over_11ms": 10,
+          "gaps_at_least_15ms": 7,
+          "mean_gap_us": 9975.075,
+          "max_exec_us": 8975,
+          "samples": 201,
+          "max_gap_us": 17950
+        },
+        "selected_csv_max_gap_us": 17869
+      },
+      "jitter": [
+        "left wheel had 10 gaps over 11 ms (max 17.869 ms)",
+        "right wheel had 10 gaps over 11 ms (max 17.950 ms)"
+      ],
+      "blockers": [],
+      "repeat_warnings": [
+        "left wheel had 2 intervals of 15\u201320 ms (max 17.869 ms)",
+        "right wheel had 7 intervals of 15\u201320 ms (max 17.950 ms)",
+        "Selected-wheel CSV confirms repeated gaps of 15\u201320 ms"
+      ],
+      "threshold_note": "Collector review criteria, not a published grading threshold",
+      "profile": "step6_observer_pi_left_2rad_s_scheduler_profile.txt",
+      "profile_review": []
+    },
+    {
+      "name": "Loaded 12 rad/s",
+      "timing": {
+        "left": {
+          "gaps_over_11ms": 10,
+          "gaps_at_least_15ms": 0,
+          "mean_gap_us": 9986.315,
+          "max_exec_us": 9673,
+          "samples": 201,
+          "max_gap_us": 13708
+        },
+        "right": {
+          "gaps_over_11ms": 10,
+          "gaps_at_least_15ms": 9,
+          "mean_gap_us": 9989.668,
+          "max_exec_us": 8973,
+          "samples": 200,
+          "max_gap_us": 17958
+        },
+        "selected_csv_max_gap_us": 13708
+      },
+      "jitter": [
+        "left wheel had 10 gaps over 11 ms (max 13.708 ms)",
+        "right wheel had 10 gaps over 11 ms (max 17.958 ms)"
+      ],
+      "blockers": [],
+      "repeat_warnings": [
+        "right wheel had 9 intervals of 15\u201320 ms (max 17.958 ms)"
+      ],
+      "threshold_note": "Collector review criteria, not a published grading threshold",
+      "profile": "step6_observer_pi_left_12rad_s_scheduler_profile.txt",
+      "profile_review": []
+    }
+  ],
+  "loaded": [
+    {
+      "speed": 2,
+      "csv": "step6_observer_pi_left_2rad_s.csv",
+      "plot": "lab09_comparison_left_2rad_s.png",
+      "motor": "left",
+      "forward_stop_operator_confirmed": true,
+      "comparison_metrics": {
+        "Step 4 encoder P": {
+          "late_encoder_rad_s": 1.48367142,
+          "late_observer_rad_s": 1.62230226,
+          "late_voltage_V": 1.0098,
+          "late_voltage_sd_V": 0.6716334044700278,
+          "near_voltage_limit_samples": 0,
+          "moving_samples": 150,
+          "step_time_s": 0.509682
+        },
+        "Step 5 observer P": {
+          "late_encoder_rad_s": 1.37012342,
+          "late_observer_rad_s": 1.49278982,
+          "late_voltage_V": 0.97614,
+          "late_voltage_sd_V": 0.03918712033308903,
+          "near_voltage_limit_samples": 0,
+          "moving_samples": 149,
+          "step_time_s": 0.509977
+        },
+        "Step 6 observer PI": {
+          "late_encoder_rad_s": 1.69221966,
+          "late_observer_rad_s": 1.8631886,
+          "late_voltage_V": 1.20258,
+          "late_voltage_sd_V": 0.05933560145477587,
+          "near_voltage_limit_samples": 0,
+          "moving_samples": 150,
+          "step_time_s": 0.506586
+        }
+      }
+    },
+    {
+      "speed": 12,
+      "csv": "step6_observer_pi_left_12rad_s.csv",
+      "plot": "lab09_comparison_left_12rad_s.png",
+      "motor": "left",
+      "forward_stop_operator_confirmed": true,
+      "comparison_metrics": {
+        "Step 4 encoder P": {
+          "late_encoder_rad_s": 9.864487019607843,
+          "late_observer_rad_s": 10.159112882352941,
+          "late_voltage_V": 4.242,
+          "late_voltage_sd_V": 0.5506736783250131,
+          "near_voltage_limit_samples": 11,
+          "moving_samples": 150,
+          "step_time_s": 0.509993
+        },
+        "Step 5 observer P": {
+          "late_encoder_rad_s": 9.58030964,
+          "late_observer_rad_s": 9.87804524,
+          "late_voltage_V": 4.19985,
+          "late_voltage_sd_V": 0.10953133113406403,
+          "near_voltage_limit_samples": 12,
+          "moving_samples": 149,
+          "step_time_s": 0.509976
+        },
+        "Step 6 observer PI": {
+          "late_encoder_rad_s": 10.82111952,
+          "late_observer_rad_s": 11.30757782,
+          "late_voltage_V": 5.19894,
+          "late_voltage_sd_V": 0.19946412308984296,
+          "near_voltage_limit_samples": 13,
+          "moving_samples": 150,
+          "step_time_s": 0.509395
+        }
+      }
+    }
+  ],
+  "timing_review_requested": true,
+  "timing_review_acknowledged": true,
+  "timing_review_trials": [
+    "Raised both-wheel run",
+    "Loaded 2 rad/s",
+    "Loaded 12 rad/s"
+  ],
+  "firmware_sha256": {
+    "ClosedLoop.py": "25b4ddad6bcff0bd17a94f68a09f3225d0128d59312733281875ab311b6d5634",
+    "EncoderDriver.py": "afea1fdc169b0fdd68d78b3843869c3eab5fabc4fcbbac37e0fb454070234328",
+    "MotorDriver.py": "403a74c0dc24f524bd62b34f22022d4c6c21a77df87a76d1414e305ef937e947",
+    "boot.py": "422b462bbf700ec66cf1c8ef2e59c0df9757daecdb11015ce034bcec6bf7b691",
+    "lab09_build.json": "89481e2f29364ae11d7a69ce04be8d6422c805a0fe06e52511c7007466023a4d",
+    "main.py": "f846257891d1177e73408d7748c8e1f1d49d61e9c6f69664fdb98b668a9134f1",
+    "observer.py": "4b8f977dd9b5b89ca12f12fb2129bb53e5ddf153607e5a15ca406fffd99e9bb0",
+    "pi_check.py": "3980e53126b986a60b1f8dc1cc7f48a50faa1d8355708f0e34a314e1f976c70e",
+    "taskbaseline.py": "b9df832b312724ee056f33171e9c458273e4fd18603f98a8a53d9cc403b5ca5e",
+    "taskmotor.py": "f5f3c78f7a4c6f6a8b8bc6f056fa0004d185452a9aef7d9b22e0d7e77f14ceb1"
+  },
+  "prior_data_sha256": {
+    "baseline_left_2rad_s.csv": "9a55f728f2e135a27e481b0e77ba64497df2084d09554aeec46a093bb2f359d8",
+    "baseline_left_12rad_s.csv": "2b688b51682e3ba30911382f389f0200303008f25cf2805aafc7ddcaafe0796f",
+    "step4_original_feedback_left_2rad_s.csv": "c98fdc0b109a0c0971aebcce81c90a1cb028ceada7c243b88d05aa138977f671",
+    "step4_original_feedback_left_12rad_s.csv": "4b300d6a027dd5de9a93d13d78f4d0ccf94143f8bddb76e2d2dc4332e5078d07",
+    "step5_observer_feedback_left_2rad_s.csv": "fae0078449a6390fa05958ff680169238df24edd0eda07cd65ce50e3edbb8fc2",
+    "step5_observer_feedback_left_12rad_s.csv": "dbc973d49336ec86036a381655ab9730c0be8a3bc64cd760c716e3ad3c782e2f"
+  },
+  "scheduler_dependency": "Board course cotask, not present as a source file in this package",
+  "numeric_checks": {
+    "observer_pass": true,
+    "observer_period_ms": 10,
+    "observer_current": [
+      1.0,
+      0.2,
+      -0.5
+    ],
+    "observer_next": [
+      1.2721924,
+      0.2163848,
+      -0.41657008
+    ],
+    "pi_pass": [
+      "accumulate",
+      "upper_hold",
+      "lower_hold",
+      "upper_unwind",
+      "lower_unwind",
+      "reset",
+      "isolation"
+    ]
+  },
+  "startup_check": "operator confirmed no uncommanded movement",
+  "operator_stop_check": "operator confirmed and MCU reported operator_abort",
+  "bench_auto_stop": "operator confirmed; MCU completed without any further command",
+  "profile_review": [],
+  "verification_status": "collected with documented timing limitation"
+}
+
+FINAL RAISED TRIAL PROFILE
+
+Profile scope: trial
+Controller: PI
+┌───────────┬───┬───────┬──────┬───────────────────────┬───────────────────────┐
+│           │   │       │      │     DURATION (ms)     │     LATENCY (ms)      │
+│ TASK NAME │PRI│PERIOD │ RUNS ├───────┬───────┬───────┼───────┬───────┬───────┤
+│           │   │ (ms)  │      │  AVG  │  MAX  │ STDEV │  AVG  │  MAX  │ STDEV │
+├───────────┼───┼───────┼──────┼───────┼───────┼───────┼───────┼───────┼───────┤
+│Left_Motor │  5│   10.0│   201│  2.349│ 10.008│  1.585│  0.452│  8.386│  0.964│
+│Right_Motor│  5│   10.0│   201│  1.985│  9.329│  0.779│  2.279│  9.885│  1.807│
+│User       │  1│   10.0│   201│  0.344│  1.018│  0.055│  4.658│ 17.607│  3.696│
+└───────────┴───┴───────┴──────┴───────┴───────┴───────┴───────┴───────┴───────┘
+
+FINAL LOADED TRIAL PROFILE AT 2 RAD/S
+
+Profile scope: trial
+Controller: PI
+┌───────────┬───┬───────┬──────┬───────────────────────┬───────────────────────┐
+│           │   │       │      │     DURATION (ms)     │     LATENCY (ms)      │
+│ TASK NAME │PRI│PERIOD │ RUNS ├───────┬───────┬───────┼───────┬───────┬───────┤
+│           │   │ (ms)  │      │  AVG  │  MAX  │ STDEV │  AVG  │  MAX  │ STDEV │
+├───────────┼───┼───────┼──────┼───────┼───────┼───────┼───────┼───────┼───────┤
+│Left_Motor │  5│   10.0│   201│  2.233│  9.957│  1.264│  0.401│  6.013│  0.830│
+│Right_Motor│  5│   10.0│   201│  1.988│  9.282│  0.773│  2.190│  9.808│  1.666│
+│User       │  1│   10.0│   201│  0.366│  4.676│  0.312│  4.501│ 17.528│  3.479│
+└───────────┴───┴───────┴──────┴───────┴───────┴───────┴───────┴───────┴───────┘
+
+FINAL LOADED TRIAL PROFILE AT 12 RAD/S
+
+Profile scope: trial
+Controller: PI
+┌───────────┬───┬───────┬──────┬───────────────────────┬───────────────────────┐
+│           │   │       │      │     DURATION (ms)     │     LATENCY (ms)      │
+│ TASK NAME │PRI│PERIOD │ RUNS ├───────┬───────┬───────┼───────┬───────┬───────┤
+│           │   │ (ms)  │      │  AVG  │  MAX  │ STDEV │  AVG  │  MAX  │ STDEV │
+├───────────┼───┼───────┼──────┼───────┼───────┼───────┼───────┼───────┼───────┤
+│Left_Motor │  5│   10.0│   201│  2.350│  9.965│  1.578│  0.404│  3.999│  0.781│
+│Right_Motor│  5│   10.0│   201│  1.940│  9.279│  0.582│  2.232│  9.809│  1.728│
+│User       │  1│   10.0│   202│  0.344│  0.995│  0.053│  4.636│ 17.556│  3.689│
+└───────────┴───┴───────┴──────┴───────┴───────┴───────┴───────┴───────┴───────┘
