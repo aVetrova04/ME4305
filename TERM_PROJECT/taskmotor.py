@@ -62,7 +62,7 @@ class TaskMotor:
         self.motor = motor
         self.encoder = encoder
         self.shared = shared
-        self.controller = ClosedLoop()
+        self.controller = controller
         self.controller.set_kp(self.shared.kp)
         self.controller.set_lim(self.shared.v_min, self.shared.v_max)
 

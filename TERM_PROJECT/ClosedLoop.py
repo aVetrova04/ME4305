@@ -11,6 +11,7 @@ class ClosedLoop:
 
         self.error_prev = 0
         self.error_now = 0
+        self.integral = 0
 
     def set_vel(self, vel):
         self.vel_need = vel
@@ -28,6 +29,7 @@ class ClosedLoop:
     def reset(self):
         self.error_prev = 0
         self.error_now = 0
+        self.integral = 0
 
     def update(self, meas):
         self.vel_now = meas
@@ -35,17 +37,19 @@ class ClosedLoop:
         # Velocity error
         self.error_now = self.vel_need - self.vel_now
 
-        # Proportional control
-        voltage = self.kp * self.error_now
+        # PI control
+        voltage = self.kp * self.error_now + self.ki * self.integral
 
         # Voltage saturation
-        if voltage > self.v_max:
-            voltage = self.v_max
+        voltage_sat = max(self.v_min, min(voltage, self.v_max))
 
-        elif voltage < self.v_min:
-            voltage = self.v_min
+        # Saturation-aware integral update
+        residual = voltage_sat - voltage
+
+        if residual == 0 or residual * self.error_now > 0:
+            self.integral += self.error_now
 
         # Save current error
         self.error_prev = self.error_now
 
-        return voltage
+        return voltage_sat

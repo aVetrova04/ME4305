@@ -10,6 +10,7 @@ from line_calibration import save_calibration, load_calibration
 from taskline import TaskLine
 from taskIMU import TaskIMU
 from IMU_calibration import initialize_imu
+from ClosedLoop import ClosedLoop
 import cotask
 
 
@@ -150,8 +151,8 @@ def main():
 
     # the fourth TaskMotor argument is present in the uploaded taskmotor.py;
     # that file creates its own controller and does not use the argument
-    left_task = TaskMotor(left_motor, left_enc, left_data, None)
-    right_task = TaskMotor(right_motor, right_enc, right_data, None)
+    left_task = TaskMotor(left_motor, left_enc, left_data, ClosedLoop())
+    right_task = TaskMotor(right_motor, right_enc, right_data, ClosedLoop())
     line_task = TaskLine(sensor, left_data, right_data, config={})
     imu_task = TaskIMU(imu, line_task, left_data, right_data)
     user_task = TaskUser(
