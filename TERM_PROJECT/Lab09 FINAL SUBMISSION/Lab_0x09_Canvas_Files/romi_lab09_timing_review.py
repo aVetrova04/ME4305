@@ -439,52 +439,107 @@ def save_comparison(folder, speed, original, observer_p, meta, rows):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+    from matplotlib.ticker import MaxNLocator, MultipleLocator
 
     series = [(original[0], original[1]), (observer_p[0], observer_p[1]), (meta, rows)]
-    titles = ('Step 4: encoder velocity controls P (observer monitoring)',
-              'Step 5: observer velocity controls P',
-              'Step 6: observer velocity controls discrete PI')
-    fig, axes = plt.subplots(4, 1, sharex=True, figsize=(8.8, 9.5))
-    volts = axes[-1]
-    velocity_range = [v for _, dataset in series for row in dataset for v in row[1:4]]
-    y0 = min(0, min(velocity_range))
-    y1 = max(velocity_range)
-    scale = max(.2, .09 * (y1-y0))
-    for ax, (settings, dataset), title, shade, line in zip(
-            axes, series, titles, ('.52', '.32', 'black'), ('--', '-.', '-')):
-        stats = metrics(settings, dataset)
-        t = [r[0] - stats['step_time_s'] for r in dataset]
-        _, ref, enc, est, voltage = zip(*dataset)
-        ax.step(t, ref, where='post', label='setpoint', color='.53', linestyle=':')
-        ax.plot(t, enc, label='encoder velocity', color='black', linewidth=.85)
-        ax.plot(t, est, label='observer estimate', color='.41', linewidth=1.25, linestyle='-.')
-        ax.set(title=title, ylabel='rad/s', ylim=(y0-scale, y1+scale))
-        if ax is axes[0]:
-            ax.legend(ncol=3, fontsize=8, loc='lower right')
-        volts.step(t, voltage, where='post', linewidth=1.15, color=shade, linestyle=line,
-                   label=title.split(':')[0])
-    for limit in ('vmin', 'vmax'):
-        volts.axhline(meta[limit], linestyle=':', color='.65',
-                      label='voltage limits' if limit == 'vmax' else None)
-    volts.set(ylabel='Command (V)', xlabel='Time from commanded step (s)',
-              ylim=(meta['vmin']-.43, meta['vmax']+.43))
-    volts.legend(ncol=4, fontsize=8, loc='lower right')
-    for ax in axes:
-        ax.grid(alpha=.22)
-    fig.suptitle('Lab 0x09 | left wheel | {:g} rad/s'.format(speed), y=.985)
-    footer = ('10 ms nominal | ±6 V | P Kp = 2 | PI Kp = {:g}, per-sample Ki = {:g}'
-              .format(meta['kp_left'], meta['ki_left']))
-    if meta['battery'] != 7.65:
-        footer += ' | battery: 7.65 V (P), {:g} V (PI)'.format(meta['battery'])
-    if meta.get('repeated_timing_warnings'):
-        footer += '\nPI run: repeated timing gaps documented in configuration'
-    fig.text(.5, .015, footer, ha='center', fontsize=8)
-    fig.tight_layout(rect=(0, .043, 1, .962))
-    path = folder / 'lab09_comparison_left_{}rad_s.png'.format(speed)
-    fig.savefig(path, dpi=170)
-    plt.close(fig)
-    return path
+    titles = ('Step 4: Encoder P (observer monitored)',
+              'Step 5: Observer P',
+              'Step 6: Observer PI')
+    figure_font = 'DejaVu Sans'
+    ink, muted = '#152637', '#4b5b6b'
+    encoder_color, estimate_color, setpoint_color = '#203348', '#006b87', '#737c88'
+    window_color, grid_color = '#ecf3f8', '#e3e9ef'
+    voltage_colors = ('#687786', '#006b87', '#a84b20')
+    voltage_styles = (':', (0, (5, 2)), '-')
 
+    with plt.rc_context({'font.family': figure_font, 'font.size': 10.5,
+                         'axes.labelcolor': ink, 'axes.axisbelow': True,
+                         'axes.edgecolor': '#a6b4c1',
+                         'xtick.color': muted, 'ytick.color': muted,
+                         'axes.unicode_minus': True,
+                         'figure.facecolor': 'white'}):
+        fig, axes = plt.subplots(4, 1, sharex=True, figsize=(8.8, 9.5))
+        fig.subplots_adjust(left=.114, right=.972, bottom=.134, top=.848, hspace=.50)
+        volts = axes[-1]
+        velocity_range = [v for _, dataset in series for row in dataset for v in row[1:4]]
+        y0, y1 = min(0.0, min(velocity_range)), max(velocity_range)
+        pad = max(.19, .084 * (y1 - y0))
+        min_time, max_time = 0.0, 0.0
+        signal_handles = []
+        voltage_handles = []
+        for num, (ax, (settings, dataset), title) in enumerate(zip(axes, series, titles)):
+            stats = metrics(settings, dataset)
+            t = [r[0] - stats['step_time_s'] for r in dataset]
+            min_time, max_time = min(min_time, t[0]), max(max_time, t[-1])
+            _, ref, enc, est, voltage = zip(*dataset)
+
+            ax.axvspan(t[-1] - .5, t[-1], facecolor=window_color, lw=0, zorder=0)
+            target, = ax.step(t, ref, where='post', label='Setpoint', color=setpoint_color,
+                              linestyle=':', linewidth=1.4, zorder=2)
+            measured, = ax.plot(t, enc, label='Encoder velocity', color=encoder_color,
+                                linewidth=1.05, zorder=4)
+            estimate, = ax.plot(t, est, label='Observer estimate', color=estimate_color,
+                                linewidth=1.35, linestyle=(0, (5, 2)), zorder=3)
+            if num == 0:
+                signal_handles = [target, measured, estimate,
+                                  Patch(facecolor=window_color, edgecolor='#c4d7e7',
+                                        label='Final 0.5 s')]
+            ax.set(ylabel='rad/s', ylim=(y0 - pad, y1 + pad))
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=4, min_n_ticks=3))
+            ax.set_title(title, loc='left', color=ink, fontweight='bold', fontsize=12.5, pad=8)
+            if speed == 2:
+                peak = max(r[2] for dt, r in zip(t, dataset) if 0 <= dt < .4)
+                focus = 'Launch peak: {:.2f} rad/s'.format(peak)
+            else:
+                focus = 'Final 0.5 s mean: {:.2f} rad/s'.format(stats['late_encoder_rad_s'])
+            ax.set_title(focus, loc='right', color=muted, fontsize=10.5, pad=8)
+            vline, = volts.step(t, voltage, where='post', linewidth=1.45,
+                                color=voltage_colors[num], linestyle=voltage_styles[num],
+                                label=titles[num].split(':', 1)[0], zorder=3+num)
+            voltage_handles.append(vline)
+
+        rail = volts.axhline(meta['vmax'], color='#9ba7b4', linestyle='--', linewidth=1,
+                             label='Voltage limits', zorder=1)
+        volts.axhline(meta['vmin'], color='#9ba7b4', linestyle='--', linewidth=1, zorder=1)
+        volts.set_title('Voltage command (PWM equivalent)', loc='left', color=ink, fontweight='bold',
+                        fontsize=12.5, pad=8)
+        volts.set(ylabel='V', xlabel='Time from commanded step (s)',
+                  ylim=(meta['vmin']-.60, meta['vmax']+.60))
+        volts.yaxis.set_major_locator(MaxNLocator(nbins=4, min_n_ticks=3))
+        volts.xaxis.set_major_locator(MultipleLocator(.25))
+        for ax in axes:
+            ax.grid(axis='y', color=grid_color, linewidth=.8)
+            ax.axvline(0, color='#c1cbd6', linewidth=.8, zorder=1)
+            for spine in ('top', 'right'):
+                ax.spines[spine].set_visible(False)
+            ax.tick_params(axis='both', color='#a6b4c1', length=3.5, pad=4)
+        axes[-1].set_xlim(min_time - .016, max_time + .023)
+
+        fig.text(.114, .974, '{:g} rad/s loaded step'.format(speed), color=ink,
+                 fontsize=22, va='top', fontweight='bold')
+        fig.text(.114, .935, 'Lab 0x09: left wheel on a straight track', va='top',
+                 fontsize=11.5, color=muted)
+        fig.legend(handles=signal_handles, ncol=4, frameon=False, loc='upper left',
+                   bbox_to_anchor=(.109, .910), borderaxespad=0, columnspacing=1.1,
+                   handlelength=2.45, handletextpad=.55, fontsize=10.3, labelcolor=ink)
+        fig.legend(handles=voltage_handles + [rail], ncol=4, frameon=False,
+                   loc='upper left', bbox_to_anchor=(.109, .079), borderaxespad=0,
+                   handlelength=2.7, columnspacing=1.4, fontsize=10.2, labelcolor=ink)
+        footer = [
+            '10 ms nominal; voltage limits {:g} to {:g} V; P Kp = 2; '
+            'PI Kp = {:g}, Ki = {:g} per sample.'
+            .format(meta['vmin'], meta['vmax'], meta['kp_left'], meta['ki_left'])
+        ]
+        if meta['battery'] != 7.65:
+            footer.append('Battery reference: 7.65 V (P), {:g} V (PI).'.format(meta['battery']))
+        if meta.get('repeated_timing_warnings'):
+            footer.append('Repeated timing gaps in the PI run are documented in the test configuration.')
+        fig.text(.114, .017, '\n'.join(footer), va='bottom', fontsize=8.6, color=muted)
+        path = folder / 'lab09_comparison_left_{}rad_s.png'.format(speed)
+        fig.savefig(path, dpi=260)
+        plt.close(fig)
+        return path
 
 def checksum(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
