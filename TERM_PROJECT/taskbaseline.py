@@ -5,13 +5,20 @@ import json
 import math
 import gc
 
-from observer import OBSERVER_PERIOD_MS
+from observer import OBSERVER_PERIOD_MS, verify_design
+from pi_check import verify_pi
 from taskmotor import MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
 
-BUILD_ID = "lab09-step3-10ms-a"
+BUILD_ID = "lab09-step6-10ms-observer-pi"
 COLUMNS = (
     "time_s,setpoint_rad_s,feedback_rad_s,estimated_rad_s,limited_voltage_V"
 )
+
+# Long motor runs repeated about every 20 samples in the original capture.
+# Collect earlier, after both motors have run, to keep that work out of them.
+GC_INTERVAL_PAIRS = 8
+GC_MIN_BUDGET_US = 5000
+GC_SLACK_MARGIN_US = 1500
 
 
 class Lab09UI:
@@ -33,6 +40,12 @@ class Lab09UI:
         self.speeds = array('f', [0] * 320)
         self.estimates = array('f', [0] * 320)
         self.volts = array('f', [0] * 320)
+        self.gc_last_pair = 0
+        self.gc_runs = 0
+        self.gc_max_pause_us = 0
+        self.gc_budget_us = GC_MIN_BUDGET_US
+        self.profile_start = False
+        self.profile_scope = "not requested"
         self.stop()
 
     def write(self, text):
@@ -44,7 +57,8 @@ class Lab09UI:
 
     def configure(self, text):
         c = json.loads(text)
-        for key in ("speed", "kp_left", "kp_right", "vmin", "vmax", "battery"):
+        for key in ("speed", "kp_left", "kp_right", "ki_left", "ki_right",
+                    "vmin", "vmax", "battery"):
             if not math.isfinite(float(c[key])):
                 raise ValueError("nonfinite " + key)
         if not 0 < abs(c['speed']) <= 15 or c['motor'] not in ('left', 'right'):
@@ -56,7 +70,9 @@ class Lab09UI:
         if c['mode'] in ('check', 'both') and abs(c['speed']) > 5:
             raise ValueError('check speed')
         if not 0 <= c['kp_left'] <= 20 or not 0 <= c['kp_right'] <= 20:
-            raise ValueError("gain")
+            raise ValueError("Kp")
+        if not 0 < c['ki_left'] <= 0.25 or not 0 < c['ki_right'] <= 0.25:
+            raise ValueError("per-sample Ki")
         if not 0 < c['battery'] <= 12 or not -c['battery'] <= c['vmin'] < 0 < c['vmax'] <= c['battery']:
             raise ValueError("voltage limits")
         if not 500 <= c['duration_ms'] <= 2500 or c['rest_ms'] != 500:
@@ -66,6 +82,8 @@ class Lab09UI:
         self.stop()
         for i, (task, data) in enumerate(zip(self.tasks, self.data)):
             data.kp = c['kp_left'] if i == 0 else c['kp_right']
+            data.ki = c['ki_left'] if i == 0 else c['ki_right']
+            task.controller.set_ki(data.ki)
             data.v_min, data.v_max = c['vmin'], c['vmax']
             task.motor.battery_voltage = c['battery']
         self.config = c
@@ -76,7 +94,12 @@ class Lab09UI:
         self.stop()
         for task in self.tasks:
             task.reset_run()
+        gc_start = ticks_us()
         gc.collect()
+        self.gc_budget_us = max(GC_MIN_BUDGET_US, ticks_diff(ticks_us(), gc_start))
+        self.gc_last_pair = 0
+        self.gc_runs = 0
+        self.gc_max_pause_us = 0
         self.count = 0
         self.index = 0
         self.reason = "running"
@@ -90,7 +113,36 @@ class Lab09UI:
             data.run_deadline_us = self.deadline
         for task in self.tasks:
             task.start_timing()
+        self.profile_scope = "not requested"
+        self.profile_start = self.config['mode'] in ('both', 'loaded')
         self.state = "rest"
+
+    def service_trial_gc(self):
+        """Collect only when the next motor updates have room to wait."""
+
+        left, right = self.tasks
+        if not left.timing_active or not right.timing_active:
+            return
+        pairs = min(left.timing_samples, right.timing_samples)
+        if pairs - self.gc_last_pair < GC_INTERVAL_PAIRS:
+            return
+
+        now = ticks_us()
+        age_us = max(ticks_diff(now, left.previous_start_us),
+                     ticks_diff(now, right.previous_start_us))
+        slack_us = MOTOR_PERIOD_MS * 1000 - age_us
+        if slack_us < self.gc_budget_us + GC_SLACK_MARGIN_US:
+            return
+        if ticks_diff(self.deadline, now) < self.gc_budget_us + GC_SLACK_MARGIN_US:
+            return
+
+        # Leave automatic collection enabled as a fallback if no slot fits.
+        gc.collect()
+        pause_us = ticks_diff(ticks_us(), now)
+        self.gc_last_pair = pairs
+        self.gc_runs += 1
+        self.gc_max_pause_us = max(self.gc_max_pause_us, pause_us)
+        self.gc_budget_us = max(self.gc_budget_us, pause_us)
 
     def record(self, now, data):
         if self.state not in ('rest', 'run'):
@@ -109,7 +161,8 @@ class Lab09UI:
     def finish(self, reason):
         self.stop()
         self.reason = reason
-        self.state = "header"
+        # main prints a scheduler snapshot before the dataset and only after stopping.
+        self.state = "profile" if self.config['mode'] in ('both', 'loaded') else "header"
 
     def report_profile(self):
         """Print the scheduler profile while both motors are stopped."""
@@ -147,10 +200,11 @@ class Lab09UI:
             elif self.state == 'header':
                 meta = dict(self.config)
                 meta.update(
-                    samples=self.count, stop_reason=self.reason, controller='P',
+                    samples=self.count, stop_reason=self.reason, controller='PI',
                     motor_period_ms=MOTOR_PERIOD_MS, controller_period_ms=MOTOR_PERIOD_MS,
                     observer_period_ms=OBSERVER_PERIOD_MS, observer_enabled=True,
-                    controller_feedback='original', observer_design='A',
+                    controller_feedback='observer', observer_design='A',
+                    ki_convention='per-sample error sum; Ki already includes Ts',
                     velocity_window='one encoder update; measured dt',
                     counts_per_rev=TICKS_PER_WHEEL_REVOLUTION,
                     feedback='encoder finite difference',
@@ -158,6 +212,9 @@ class Lab09UI:
                     heading_correction=False, line_correction=False,
                     timing_left=self.tasks[0].timing_summary(),
                     timing_right=self.tasks[1].timing_summary(),
+                    profile_scope=self.profile_scope,
+                    scheduled_gc={'runs': self.gc_runs,
+                                  'max_pause_us': self.gc_max_pause_us},
                 )
                 self.write('# LAB09 BEGIN')
                 self.write('# ' + json.dumps(meta))
@@ -216,6 +273,10 @@ class Lab09UI:
                     self.write('# LAB09 READY ' + BUILD_ID)
                 elif ch == b'p' and self.state == 'idle':
                     self.report_profile()
+                elif ch == b'n' and self.state == 'idle':
+                    self.stop()
+                    verify_design(TICKS_PER_WHEEL_REVOLUTION)
+                    verify_pi()
                 elif ch == b'd' and self.state == 'idle':
                     self.buffer = bytearray()
                     self.state = 'config'
@@ -227,4 +288,7 @@ class Lab09UI:
                         self.stop()
                         self.state = 'idle'
                         self.write('# LAB09 ERROR ' + str(error))
+            # Handle a pending stop before considering maintenance work.
+            if self.state in ('rest', 'run'):
+                self.service_trial_gc()
             yield self.state

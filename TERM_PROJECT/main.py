@@ -4,6 +4,7 @@ import gc
 from MotorDriver import MotorDriver
 from EncoderDriver import EncoderDriver
 from observer import Observer, OBSERVER_PERIOD_MS, verify_design
+from pi_check import verify_pi
 from taskmotor import MotorData, TaskMotor, MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
 from taskbaseline import Lab09UI
 import cotask
@@ -21,6 +22,7 @@ def main():
     if MOTOR_PERIOD_MS != OBSERVER_PERIOD_MS:
         raise ValueError("Motor task period and observer design must match")
     verify_design(TICKS_PER_WHEEL_REVOLUTION)
+    verify_pi()
     gc.collect()
 
     pwm_tim = Timer(2, freq=20_000)
@@ -50,19 +52,36 @@ def main():
     user_task = Lab09UI(USB_VCP(), left_data, right_data, system,
                         left_task, right_task, getattr(cotask.task_list, "profile", None))
 
-    cotask.task_list.append(cotask.Task(
+    left_job = cotask.Task(
         left_task.taskmotor_gen_fcn(), name="Left_Motor",
-        priority=5, period=MOTOR_PERIOD_MS, profile=True))
-    cotask.task_list.append(cotask.Task(
+        priority=5, period=MOTOR_PERIOD_MS, profile=True)
+    right_job = cotask.Task(
         right_task.taskmotor_gen_fcn(), name="Right_Motor",
-        priority=5, period=MOTOR_PERIOD_MS, profile=True))
-    cotask.task_list.append(cotask.Task(
+        priority=5, period=MOTOR_PERIOD_MS, profile=True)
+    user_job = cotask.Task(
         user_task.taskuser_gen_fcn(), name="User",
-        priority=1, period=10, profile=True))
+        priority=1, period=10, profile=True)
+    jobs = (left_job, right_job, user_job)
+    for job in jobs:
+        cotask.task_list.append(job)
+    reset_profile = tuple(getattr(job, "reset_profile", None) for job in jobs)
 
     try:
         while not system.exit_requested:
             cotask.task_list.pri_sched()
+            if user_task.profile_start:
+                # The user dispatch that prepared the trial has already ended.
+                user_task.profile_start = False
+                if all(reset_profile):
+                    for reset in reset_profile:
+                        reset()
+                    user_task.profile_scope = "trial"
+                else:
+                    user_task.profile_scope = "cumulative"
+            if user_task.state == "profile":
+                # Both wheels are disabled; snapshot before sending sample rows.
+                user_task.report_profile()
+                user_task.state = "header"
     except KeyboardInterrupt:
         print("Stopped by Ctrl-C")
     finally:

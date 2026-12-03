@@ -17,8 +17,9 @@ class MotorData:
         # Manual PWM command, in percent.
         self.cycle = 0
 
-        # Shared closed-loop settings.
+        # Shared closed-loop settings. Ki multiplies the per-sample error sum.
         self.kp = 0.0
+        self.ki = 0.0
         self.v_min = -3.0
         self.v_max = 3.0
 
@@ -69,6 +70,7 @@ class TaskMotor:
         self.controller = controller if controller is not None else ClosedLoop()
         self.observer = observer
         self.controller.set_kp(self.shared.kp)
+        self.controller.set_ki(self.shared.ki)
         self.controller.set_lim(self.shared.v_min, self.shared.v_max)
 
         # Step-response commands, in percent.
@@ -93,6 +95,8 @@ class TaskMotor:
         self.total_gap_us = 0
         self.max_gap_us = 0
         self.max_exec_us = 0
+        self.gaps_over_11ms = 0
+        self.gaps_at_least_15ms = 0
 
     def reset_run(self):
         """Zero the measured and estimated displacement at the same point."""
@@ -111,6 +115,8 @@ class TaskMotor:
         self.total_gap_us = 0
         self.max_gap_us = 0
         self.max_exec_us = 0
+        self.gaps_over_11ms = 0
+        self.gaps_at_least_15ms = 0
         self.timing_active = True
 
     def record_timing(self, start_us):
@@ -122,6 +128,10 @@ class TaskMotor:
             gap_us = ticks_diff(start_us, self.previous_start_us)
             self.total_gap_us += gap_us
             self.max_gap_us = max(self.max_gap_us, gap_us)
+            if gap_us > 11000:
+                self.gaps_over_11ms += 1
+            if gap_us >= 15000:
+                self.gaps_at_least_15ms += 1
         self.previous_start_us = start_us
         self.timing_samples += 1
 
@@ -136,10 +146,12 @@ class TaskMotor:
             "mean_gap_us": mean_gap_us,
             "max_gap_us": self.max_gap_us,
             "max_exec_us": self.max_exec_us,
+            "gaps_over_11ms": self.gaps_over_11ms,
+            "gaps_at_least_15ms": self.gaps_at_least_15ms,
         }
 
     def velocity_control(self):
-        """Use the original feedback and monitor the observer at 10 ms."""
+        """Use the current observer estimate as PI feedback at 10 ms."""
 
         now_us = ticks_us()
         deadline = self.shared.run_deadline_us
@@ -156,7 +168,7 @@ class TaskMotor:
         displacement_rad = self.observer.get_displacement_rad()
         self.shared.estimated_speed_rad_s = self.observer.get_velocity_rad_s()
 
-        # Step 3 keeps the existing P controller on the original signal.
+        # Use the current estimate, then advance the observer after applying voltage.
         requested = self.shared.velocity_setpoint
         if requested == 0:
             if self.closed_loop_enabled:
@@ -169,7 +181,7 @@ class TaskMotor:
             self.controller.set_kp(self.shared.kp)
             self.controller.set_lim(self.shared.v_min, self.shared.v_max)
             self.controller.set_vel(requested)
-            voltage_V = self.controller.update(self.shared.measured_speed_rad_s)
+            voltage_V = self.controller.update(self.shared.estimated_speed_rad_s)
             if not self.closed_loop_enabled:
                 self.motor.enable()
                 self.closed_loop_enabled = True
@@ -354,6 +366,7 @@ class TaskMotor:
         self.shared.limited_voltage_V = 0.0
         self.shared.capture_callback = None
         self.shared.run_deadline_us = None
+        self.controller.reset()
 
         self.shared.request = False
         self.shared.busy = False
