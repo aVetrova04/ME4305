@@ -34,11 +34,13 @@ class TaskIMU:
     BAR_MIN_BLACK_SENSORS = 6
     BAR_CONFIRM_SAMPLES = 1
 
-    def __init__(self, imu, line_task, left_data, right_data):
+    def __init__(self, imu, line_task, left_data, right_data, shared=None):
         self.imu = imu
         self.line_task = line_task
         self.left_data = left_data
         self.right_data = right_data
+        self.shared = shared
+        self.go = False
         self.state = self.IDLE
         self.running = False
         self.stop_reason = None
@@ -61,6 +63,10 @@ class TaskIMU:
     def start(self, base_speed, kp_line, max_correction):
         if self.running or self.line_task.running:
             raise RuntimeError("A steering task is already running")
+        if self.shared is not None:
+            if not self.shared.begin_task("imu"):
+                raise RuntimeError("Another behavior owns the wheel requests")
+        self.go = False
         self.base_speed = abs(float(base_speed))
         self.kp_line = kp_line
         self.max_line_correction = max_correction
@@ -74,11 +80,22 @@ class TaskIMU:
         self.target_count = 0
         self.bar_count = 0
         self.cleared_start_line = False
-        self.line_task.start(base_speed, kp_line, max_correction)
+        # TaskIMU owns the behavior; its line-following phase is subordinate.
+        try:
+            self.line_task.start(
+                base_speed, kp_line, max_correction, claim=False
+            )
+        except Exception:
+            if self.shared is not None:
+                self.shared.complete_task("imu")
+            raise
         self.state = self.FOLLOW_START
         self.running = True
 
     def stop(self, reason="operator"):
+        self.go = False
+        if self.shared is not None:
+            self.shared.complete_task("imu")
         if self.line_task.running:
             self.line_task.stop(reason)
         self.left_data.velocity_setpoint = 0.0
@@ -108,6 +125,9 @@ class TaskIMU:
 
     def taskimu_gen_fcn(self):
         while True:
+            if self.shared is not None and self.shared.is_task_requested("imu"):
+                self.go = True
+
             if self.running:
                 try:
                     now = ticks_ms()
@@ -188,7 +208,7 @@ class TaskIMU:
                                     self.right_data.velocity_setpoint = 0.0
                                     self.line_task.start(
                                         self.base_speed, self.kp_line,
-                                        self.max_line_correction
+                                        self.max_line_correction, claim=False
                                     )
                                     self.target_start_ms = now
                                     self.state = self.FOLLOW_TARGET

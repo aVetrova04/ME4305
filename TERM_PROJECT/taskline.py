@@ -8,11 +8,13 @@ class TaskLine:
     MAX_SAMPLES = 1500        # 20 ms task period gives about 30 seconds
     NO_LINE = 1000000.0      # sent as a blank field in the CSV output
 
-    def __init__(self, sensor, left_data, right_data, config):
+    def __init__(self, sensor, left_data, right_data, config, shared=None):
         self.sensor = sensor
         self.left_data = left_data
         self.right_data = right_data
         self.config = config
+        self.shared = shared
+        self.go = False
 
         self.running = False
         self.base_speed = 0.0
@@ -31,7 +33,8 @@ class TaskLine:
         self.capture_ready = False
         self.capture_reason = ""
 
-    def start(self, base_speed, kp_line, max_correction, capture=False):
+    def start(self, base_speed, kp_line, max_correction, capture=False,
+              claim=True):
         if capture:
             # Allocate before starting the wheels, not in the timed task loop.
             self.time_ms = array('I', [0] * self.MAX_SAMPLES)
@@ -39,6 +42,10 @@ class TaskLine:
         else:
             self.time_ms = None
             self.centroid_log = None
+        if self.shared is not None and claim:
+            if not self.shared.begin_task("line"):
+                raise RuntimeError("Another behavior owns the wheel requests")
+        self.go = False
         self.base_speed = abs(float(base_speed))
         self.kp_line = float(kp_line)
         self.max_correction = abs(float(max_correction))
@@ -54,6 +61,9 @@ class TaskLine:
 
     def stop(self, reason="operator"):
         self.running = False
+        self.go = False
+        if self.shared is not None:
+            self.shared.complete_task("line")
         self.left_data.velocity_setpoint = 0.0
         self.right_data.velocity_setpoint = 0.0
         if self.capture_active:
@@ -63,6 +73,9 @@ class TaskLine:
 
     def taskline_gen_fcn(self):
         while True:
+            if self.shared is not None and self.shared.is_task_requested("line"):
+                self.go = True
+
             if self.running:
                 try:
                     centroid = self.sensor.update()
