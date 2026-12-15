@@ -4,7 +4,7 @@ from array import array
 
 # A task compatible with cotask.py that handles debounce for up to 16 switches
 # connected to different ExtInt ISR lines.
-class task_switch:
+class SwitchDriver:
 
     # Create a task object using a defined set of switch pins and a queue
     # to store edge events.
@@ -18,7 +18,7 @@ class task_switch:
     #    switches A collection of pyb.Pin objects used to read the switches. All
     #             switches must use unique ISR lines.
     #
-    def __init__(self, event_queue, switches):
+    def __init__(self, event_queue: object, switches: object) -> None:
         # A Queue used to store edge detection events
         self._event_queue = event_queue
 

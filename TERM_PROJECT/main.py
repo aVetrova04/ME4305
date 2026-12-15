@@ -1,8 +1,10 @@
 from pyb import Pin, Timer, USB_VCP
 import gc
+import queue
 
 from MotorDriver import MotorDriver
 from EncoderDriver import EncoderDriver
+from SwitchDriver import SwitchDriver
 from observer import Observer, OBSERVER_PERIOD_MS, verify_design
 from pi_check import verify_pi
 from taskmotor import MotorData, TaskMotor, MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
@@ -36,6 +38,11 @@ def main():
     right_motor.disable()
 
     # Same physical encoder pins as the supplied rewired checkpoint.
+    front_q = queue.Queue()
+    side_q = queue.Queue()
+    front_switch = SwitchDriver(front_q, [])
+    side_switch = SwitchDriver(side_q, [])
+
     left_enc = EncoderDriver(1, Pin.cpu.A8, Pin.cpu.A9, polarity=1)
     right_enc = EncoderDriver(3, Pin.cpu.B4, Pin.cpu.B5, polarity=-1)
     left_data = MotorData()

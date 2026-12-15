@@ -17,8 +17,10 @@ class EncoderDriver:
         self.timer.channel(1, pin=chA_pin, mode=Timer.ENC_AB)
         self.timer.channel(2, pin=chB_pin, mode=Timer.ENC_AB)
 
-        # Logical encoder state.
+        # Logical encoder state. position may be zeroed by a behavior/test.
+        # total_position is monotonic and is used for continuous odometry.
         self.position = 0
+        self.total_position = 0
         self.delta = 0
         self.dt = 0
 
@@ -48,6 +50,7 @@ class EncoderDriver:
 
         # Accumulate the corrected signed change.
         self.position += self.delta
+        self.total_position += self.delta
 
         # Find elapsed time in seconds.
         now = ticks_us()
@@ -60,6 +63,10 @@ class EncoderDriver:
     def get_position(self):
         '''Returns the position calculated by the most recent update().'''
         return self.position
+
+    def get_total_position(self):
+        """Return monotonic encoder ticks, unaffected by zero()."""
+        return self.total_position
 
     def get_velocity(self):
         '''Returns velocity in encoder ticks per second.'''
