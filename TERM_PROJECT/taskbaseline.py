@@ -6,7 +6,7 @@ import math
 import gc
 
 from observer import OBSERVER_PERIOD_MS, verify_design
-from pi_check import verify_pi
+from TERM_PROJECT.misc.pi_check import verify_pi
 from taskmotor import MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
 
 BUILD_ID = "lab09-step6-10ms-observer-pi"

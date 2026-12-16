@@ -4,7 +4,7 @@ import gc
 from MotorDriver import MotorDriver
 from EncoderDriver import EncoderDriver
 from observer import Observer, OBSERVER_PERIOD_MS, verify_design
-from pi_check import verify_pi
+from TERM_PROJECT.misc.pi_check import verify_pi
 from taskmotor import MotorData, TaskMotor, MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
 from taskbaseline import Lab09UI
 from IMU_calibration import initialize_imu
@@ -33,7 +33,30 @@ import cotask
 # Example only (not enabled):
 # (0.50, 0.00, 0.06, "straight", 2,
 #  {"distance_mm": 300, "allowable_error_mm": 20, "backwards": True})
+# (100, 800) start interpreted as (0, 0) --> offset
 GPS_WAYPOINTS = ()
+# TODO: CHECKPOINT COORDINATES - NO CORRECTION, TURN ANGLE MAGNITUDE ONLY
+# TODO: add custom line follow gains
+# AT CP0 (100, 800) - CP1 - lane change: trigger task no args
+# AT CP1 (1300, 600) - CP2 - turn (14.47deg) then straight (800.391mm)
+# AT CP2 (2075, 800) - cage - turn (102.095deg + 14.47deg) then straight (333.631mm)
+# AT within cage (2000, 475) - turn (77.905deg)
+# straight (till wall) - straight (mm) -- DRIVE STRAIGHT TILL ISR [figure out]
+# backup (till line) (1775, 475)- straight (backwards) (125mm)
+# turn (90deg)
+# UNTIL (1775,225) - straight (75mm)
+# turn (90deg)
+# straight (300mm)
+# straight (backwards) (300mm)
+# turn (90deg)
+# straight (100mm)
+# AT (1775, 100) - turn (90deg) then straight (475mm)
+# AT (1300, 100) - line follow
+# AT (1300, 100) - AGAIN AFTER CIRCLE - straight (200mm)
+# AT (1100, 100) - line follow
+# AT CP6 (200, 100) - CP7 - turn (116.57deg) then straight (447.214mm)
+# AT CP7 (400, 500) - CP8 - turn (108.435deg) then straight (424.264mm)
+# AT CP8 (100, 800) - NOMINAL (0, 0) - done: turn off.
 
 # Eight analog channels are the ones used by the supplied line_sensor.py and
 # line_calibration.json (printed sensor outputs 3 through 10).  This pin order
@@ -117,7 +140,7 @@ def main():
     # IMU requests expose their go flags for the Dictator handoff; Straight
     # and Turn accept their own GPS requests because each waypoint carries
     # the required distance/angle arguments.
-    line_cal = load_calibration("line_calibration.json", CHANNELS, min_span=10)
+    line_cal = load_calibration("Lab09 FINAL SUBMISSION/line_calibration.json", CHANNELS, min_span=10)
     line_sensor = LineSensor(
         LINE_SENSOR_PINS, line_cal["black"], line_cal["white"]
     )
