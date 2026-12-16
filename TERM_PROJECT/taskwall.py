@@ -92,8 +92,6 @@ class TaskWall:
             self.shared.wall_pressed = pressed
             self.shared.wall_last_switch = switch_id
 
-        # A press is a wall/contact trigger.  It remains latched until an
-        # explicitly interested task calls shared.clear_wall_flag().
         if pressed:
             self.wall = True
             self.event_count += 1
@@ -104,8 +102,7 @@ class TaskWall:
         """Advance debounce logic once and process all queued edge events."""
         next(self._debounce_generator)
 
-        # Catch a bumper that is already held at boot; edge interrupts only
-        # report transitions that occur after ExtInt has been attached.
+        # Scan once for a bumper already held when interrupts were attached.
         if self._initial_level_scan:
             self._initial_level_scan = False
             for pin in self.switch_pins:
@@ -119,8 +116,7 @@ class TaskWall:
             self._record_event(event)
 
         self.queue_overflow_seen = self.event_queue.overflow_count
-        # Consumers clear the shared latch directly; mirror that state locally
-        # so the generator's yielded status also reflects the acknowledgment.
+        # Mirror a consumer clearing the shared latch.
         if self.shared is not None:
             self.wall = self.shared.wall
         return self.wall

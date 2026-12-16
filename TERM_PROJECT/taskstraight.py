@@ -48,7 +48,6 @@ class TaskStraight:
         self.stop_reason = None
         self.completed = False
 
-        # Match the exact odometry scale/sign used by the GPS instance.
         self.wheel_radius_m = gps.wheel_radius_m
         self.ticks_per_wheel_revolution = gps.ticks_per_wheel_revolution
         self.forward_sign = gps.forward_sign
@@ -153,12 +152,10 @@ class TaskStraight:
 
         self.start_gps_x_m = float(self.gps.x_m)
         self.start_gps_y_m = float(self.gps.y_m)
-        # GPS's heading is already relative to its launch axis, so this angle
-        # places the requested endpoint in the same global x/y frame.
+        # GPS heading is relative to the launch axis.
         self.start_gps_heading_rad = float(self.gps.shared.heading_rad)
         target_m = distance_mm / 1000.0
-        # Reverse travel has the same body heading but an endpoint behind the
-        # robot.  GPS uses signed wheel displacement, so project by travel_sign.
+        # Project the endpoint behind the robot for reverse travel.
         self.target_gps_x_m = (
             self.start_gps_x_m + self.travel_sign * target_m *
             math.cos(self.start_gps_heading_rad)
@@ -209,8 +206,7 @@ class TaskStraight:
         self.local_x_m += distance_m * math.cos(midpoint_heading)
         self.local_y_m += distance_m * math.sin(midpoint_heading)
         self.previous_relative_heading_rad = relative_heading
-        # Convert signed body-axis displacement into positive progress toward
-        # the requested endpoint for both forward and reverse travel.
+        # Progress toward the endpoint is positive in either direction.
         self.progress_m = self.travel_sign * self.local_x_m
         return heading, relative_heading
 
@@ -235,21 +231,17 @@ class TaskStraight:
         steer = max(-self.MAX_STEER_RAD_S,
                     min(self.MAX_STEER_RAD_S, steer))
 
-        # This robot's motor convention is negative=forward, positive=reverse.
-        # Differential yaw response is determined by the left/right speed
-        # difference in either direction; only the common-mode request flips.
+        # Reverse travel flips common speed; differential steering keeps its sign.
         base_request = -self.travel_sign * speed
         left_request = base_request + steer
         right_request = base_request - steer
 
         if self.travel_sign > 0:
-            # Forward-only saturation: both wheel requests remain <= 0.
             left_request = max(-self.max_forward_speed_rad_s,
                                min(0.0, left_request))
             right_request = max(-self.max_forward_speed_rad_s,
                                 min(0.0, right_request))
         else:
-            # Reverse-only saturation: both wheel requests remain >= 0.
             left_request = max(0.0, min(self.max_forward_speed_rad_s,
                                         left_request))
             right_request = max(0.0, min(self.max_forward_speed_rad_s,

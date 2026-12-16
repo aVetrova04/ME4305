@@ -1,52 +1,3 @@
-# check out interrupts later to maybe integrate the line sensor with this
-# TODO: FIRST TIME EVER
-    # Enter IMU Mode and let it run auto calibration
-    # Do the thingy and read CALIB_STAT
-    # (SYS)(GYR)(ACC)(MAG) 2 bits each: 00=uncalibrated, 11=calibrated
-    # If all good, save the calibration profile (radius and offsets)
-
-# TODO: ON STARTUP
-    # [CONFIG_MODE]: xxxx0000b on startup
-
-    # CHECK IF DEVICE IS ALIVE
-    # Set bit SELF_TEST in SYS_TRIGGER register
-    # Wait 400ms
-    # Read SYS_ERROR register (0x3A)
-        # 0 --> no error
-        # 3 --> error
-            # Read ST_RESULT (0x36) --> 1=success, 0=fail
-            # xxxx(MCU)(GYR)(MAG)(ACC)
-
-    # LOAD CALIBRATION PROFILE
-    # From saved calibration profile:
-    #Set ACCELEROMETER radius
-        # ACC_RADIUS_(MSB/LSB)
-    #Sensor calibration offsets (6-bit/sensor MSB&LSB of each axis)
-        # Write calibration value
-        # Ex register name: ACC_OFFSET_X_LSB
-
-# TODO: Operating mode configuration - IMU MODE (packaged accel and gyro data)
-    # Write to [OPR_MODE]: xxxx1000b
-
-# TODO: Define axes for IMU
-    # Write to AXIS_MAP_CONFIG and AXIS_MAP_SIGN
-        # [AXIS_MAP_CONFIG]: xx100100 (CHECK - this is the default)
-        # [AXIS_MAP_SIGN]: xxxxx110 (SET - remap sign of x and y)
-    # Use table and graphic in datasheet AND Windows convention
-    # Windows PITCH increases from turning clockwise (-180--180)
-    # YAW increases from turning clockwise (0--360)
-# ** Sensor power modes can be configured
-
-# TODO: Configure units for IMU (fusion) mode
-    # Write to [UNIT_SEL]: 0xxxx000b [WINDOWS, E: (deg), (deg/s), (m/s^2)]
-
-# TODO: Read sensor data
-    # [ACC/GYR]_DATA_[X/Y/Z]_[MSB/LSB] - accelerometer/gyroscope (deg/s)
-    # EUL_[HEADING/ROLL/PITCH]_[MSB/LSB] - Euler angles
-    # GRV_DATA_[X/Y/Z] - gravity angle
-
-# TODO: Use the IMU for orientation and angular rate, and the encoders for forward-speed estimation
-
 from micropython import const
 from struct import calcsize, unpack_from
 from pyb import delay
@@ -87,9 +38,7 @@ class BNO055:
     COUNTS_PER_DEGREE = 16.0
     DEG_TO_RAD = pi / 180.0
 
-    # Fixed mounting configuration from the original TODO:
-    # AXIS_MAP_CONFIG = 0b00100100 (0x24)
-    # AXIS_MAP_SIGN   = 0b00000110 (0x06), flip sensor X and Y.
+    # Default mount flip for sensor X and Y.
     DEFAULT_AXIS_MAP_CONFIG = const(0x24)
     DEFAULT_AXIS_MAP_SIGN = const(0x06)
 
@@ -168,7 +117,7 @@ class BNO055:
         # Degree-based Euler angles and degrees/second gyro rates.
         self.write_reg(self.UNIT_SEL, 0x00)
 
-        # Apply the mounting configuration from the TODO comments.
+        # Apply the configured axis mapping.
         self.write_reg(
             self.AXIS_MAP_CONFIG, self.axis_map_config
         )

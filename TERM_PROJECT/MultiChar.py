@@ -69,7 +69,6 @@ class MultiChar:
             elif self.char_buf == ["-"]:
                 pass
 
-            # Valid integer.
             else:
                 self.vcp.write(b"\r\n")
 

@@ -66,8 +66,8 @@ class TaskTurn:
             raise ValueError("Turn angle must be finite")
         if abs(desired_angle_deg) > self.MAX_ABS_TURN_DEG:
             raise ValueError("Turn angle exceeds the 720 degree safety limit")
-        if max_wheel_speed_rad_s <= 0:
-            raise ValueError("Maximum turn wheel speed must be positive")
+        if not self._finite(max_wheel_speed_rad_s) or max_wheel_speed_rad_s <= 0:
+            raise ValueError("Maximum turn wheel speed must be finite and positive")
         if self.running:
             raise RuntimeError("Turn task is already running")
         if timeout_ms is not None and int(timeout_ms) <= 0:

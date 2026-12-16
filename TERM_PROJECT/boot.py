@@ -1,5 +1,3 @@
-# boot.py
-# MicroPython runs main.py automatically after this file exits.
 from pyb import Pin
 
 # keep both motor drivers asleep during startup

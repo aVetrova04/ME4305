@@ -8,8 +8,7 @@ CHANNELS = [3, 4, 5, 6, 7, 8, 9, 10]
 # Channel 7 is the center of the complete 13-channel array.
 SENSOR_POSITIONS_MM = [16, 12, 8, 4, 0, -4, -8, -12]
 
-# A small positive reading on bare white is normal ADC noise. Require at
-# least half the weight of one fully black sensor before following a line.
+# Reject weak signals from bare-white ADC noise.
 MIN_TOTAL_LINE_WEIGHT = 0.1
 
 

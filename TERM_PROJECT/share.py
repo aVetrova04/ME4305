@@ -7,8 +7,7 @@ class SharedData:
     TASK_NAMES = ("line", "imu", "straight", "turn")
 
     def __init__(self):
-        # GPS output. Coordinates are metres in the launch frame: +x is the
-        # launch heading and +y is left for a positive/CCW heading.
+        # Launch frame in metres: +x forward, +y left.
         self.x_m = 0.0
         self.y_m = 0.0
         self.heading_rad = 0.0
@@ -26,8 +25,7 @@ class SharedData:
         self.active_args = None
         self.active_waypoint = -1
         self.active_request_id = 0
-        # Monotonic acknowledgements let GPS count actual task starts rather
-        # than merely counting requests that might never be accepted.
+        # GPS counts acknowledged task starts.
         self.last_started_request_id = 0
         self.last_started_waypoint = -1
         self.last_cancelled_request_id = 0
@@ -35,15 +33,13 @@ class SharedData:
         self.last_completed_task = None
         self.last_task_error = None
 
-        # Individual flags make the request state visible to task generators
-        # and to a higher-level Dictator/debug interface.
+        # Flags expose requests to tasks and supervisory code.
         self.go_line = False
         self.go_imu = False
         self.go_straight = False
         self.go_turn = False
 
-        # Sticky wall/bump event published by TaskWall.  The sensor task never
-        # clears this automatically; a consumer acknowledges it explicitly.
+        # Wall events stay latched until acknowledged by a consumer.
         self.wall = False
         self.wall_pressed = False
         self.wall_event_count = 0

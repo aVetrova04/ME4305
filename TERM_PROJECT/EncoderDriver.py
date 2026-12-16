@@ -12,31 +12,24 @@ class EncoderDriver:
             raise ValueError("Encoder polarity must be -1 or 1")
         self.polarity = polarity
 
-        # Configure a 16-bit timer for quadrature decoding.
         self.timer = Timer(tim, period=0xFFFF, prescaler=0)
         self.timer.channel(1, pin=chA_pin, mode=Timer.ENC_AB)
         self.timer.channel(2, pin=chB_pin, mode=Timer.ENC_AB)
 
-        # Logical encoder state. position may be zeroed by a behavior/test.
-        # total_position is monotonic and is used for continuous odometry.
+        # zero() resets position; total_position keeps the odometry reference.
         self.position = 0
         self.total_position = 0
         self.delta = 0
         self.dt = 0
 
-        # References used by the next update().
         self.prev_count = self.timer.counter()
-
-
         self.prev_time = ticks_us()
 
     def update(self):
         '''Updates position and velocity information from the timer.'''
 
-        # Read the current raw 16-bit hardware count.
         current_count = self.timer.counter()
 
-        # Find the raw change since the previous update.
         self.delta = current_count - self.prev_count
 
         # Correct for 16-bit timer underflow/overflow.
@@ -48,15 +41,12 @@ class EncoderDriver:
         # current wiring: raw counts run opposite to commanded motor effort
         self.delta *= self.polarity
 
-        # Accumulate the corrected signed change.
         self.position += self.delta
         self.total_position += self.delta
 
-        # Find elapsed time in seconds.
         now = ticks_us()
         self.dt = ticks_diff(now, self.prev_time) / 1_000_000
 
-        # Save references for the next update.
         self.prev_count = current_count
         self.prev_time = now
 

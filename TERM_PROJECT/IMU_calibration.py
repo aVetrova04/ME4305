@@ -1,7 +1,4 @@
-# imu_calibration.py
-#
-# Save and load BNO055 calibration independently of QTR calibration.
-# Motors must be disabled during startup calibration.
+# Keep motors disabled during IMU calibration.
 
 import json
 from pyb import delay
