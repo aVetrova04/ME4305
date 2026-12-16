@@ -34,7 +34,7 @@ import cotask
 # (0.50, 0.00, 0.06, "straight", 2,
 #  {"distance_mm": 300, "allowable_error_mm": 20, "backwards": True})
 # (100, 800) start interpreted as (0, 0) --> offset
-GPS_WAYPOINTS = (0, 0, .010, "straight", 1, 300)
+GPS_WAYPOINTS = (0, 0, .010, "straight", 1, {"distance_mm": 300, "allowable_error_mm": 20, "backwards": True})
 # TODO: CHECKPOINT COORDINATES - NO CORRECTION, TURN ANGLE MAGNITUDE ONLY
 # TODO: add custom line follow gains
 # AT CP0 (100, 800) - CP1 - lane change: trigger task no args
