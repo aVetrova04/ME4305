@@ -7,6 +7,7 @@ PROFILE_FILE = "imu_calibration.json"
 PROFILE_LENGTH = 22
 PROFILE_VERSION = 1
 CALIBRATION_TIMEOUT_MS = 180000
+PROFILE_CONFIG_KEYS = ("version", "mode", "axis_map_config", "axis_map_sign")
 
 
 def _metadata(imu):
@@ -24,7 +25,11 @@ def validate_calibration(data, imu):
     if not isinstance(data, dict):
         raise ValueError("Calibration JSON must contain an object")
 
-    if data.get("metadata") != _metadata(imu):
+    saved = data.get("metadata")
+    expected = _metadata(imu)
+    # Software heading and yaw signs affect readings after calibration.
+    if (not isinstance(saved, dict) or
+            any(saved.get(key) != expected[key] for key in PROFILE_CONFIG_KEYS)):
         raise ValueError("Calibration configuration mismatch")
 
     profile = data.get("profile")

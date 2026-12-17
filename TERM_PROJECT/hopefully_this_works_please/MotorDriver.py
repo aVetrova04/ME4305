@@ -39,13 +39,18 @@ class MotorDriver:
             effort = -100
 
         effort *= self.polarity
+        duty = int(abs(effort))
+        if duty == 0:
+            # Zero PWM brakes an awake driver without changing DIR.
+            self._pwm_chan.pulse_width_percent(0)
+            return
 
-        if effort >= 0:
+        if effort > 0:
             self._dir_pin.high()
         else:
             self._dir_pin.low()
 
-        self._pwm_chan.pulse_width_percent(int(abs(effort)))
+        self._pwm_chan.pulse_width_percent(duty)
 
     def set_voltage(self, voltage):
         # conversion stays at the driver boundary; match its integer pwm

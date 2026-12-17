@@ -19,32 +19,27 @@ from GPS import GPS, GPS_PERIOD_MS, MAP_ORIGIN_MM
 _boot_heap("navigation loaded")
 
 
-# "route" tests the coordinate gates, straight, turn, line and PC12 recovery.
-# "lane" tests the GPS-requested lane change on the existing two-line fixture.
-# "wheels" tests the two motors and encoders with the chassis raised.
-GPS_TEST = "wheels"
+# Select one GPS behavior per reset. "wheels" and "imu_signs" are bench checks.
+GPS_TEST = "straight"
 MAP_Y_SIGN = 1                 # +1 when physical left from launch increases map Y
-IMU_HEADING_SIGN = 1           # Confirm heading increases on physical CCW turns
+IMU_HEADING_SIGN = -1          # Convert BNO055 clockwise Euler heading to CCW.
 IMU_YAW_RATE_SIGN = 1          # Confirm yaw rate is positive during a physical CCW turn
 GATE_RADIUS_MM = 12
 LINE_SETTINGS = {"base_speed": 2.5, "kp_line": 0.12, "max_correction": 1.2}
 LINE_YAW_DAMPING = 0.35
-LINE_LOSS_WARNING = "GPS test WARNING Line centroid undefined. Continuing with straight fallback."
-
 START_X, START_Y = MAP_ORIGIN_MM
-STRAIGHT_END_MM = (START_X + 80, START_Y)
-LINE_END_MM = (START_X + 80, START_Y + MAP_Y_SIGN * 80)
+TRAVEL_TARGET_MM = (START_X + 80, START_Y)
 GPS_TEST_ROUTES = {
-    "route": (
+    "straight": (
         (START_X, START_Y, "straight", {
-            "target_map_mm": STRAIGHT_END_MM, "allowable_error_mm": 10,
+            "target_map_mm": TRAVEL_TARGET_MM, "allowable_error_mm": 8,
         }),
-        STRAIGHT_END_MM + ("turn", {"desired_angle_deg": 90}),
-        STRAIGHT_END_MM + ("line", dict(
-            LINE_SETTINGS, until_mm=LINE_END_MM, line_loss_fallback_speed_rad_s=1.5
-        )),
-        LINE_END_MM + ("wall", {}),
     ),
+    "line": (
+        (START_X, START_Y, "line", dict(LINE_SETTINGS, until_mm=TRAVEL_TARGET_MM)),
+    ),
+    "turn": ((START_X, START_Y, "turn", {"desired_angle_deg": 90}),),
+    "wall": ((START_X, START_Y, "wall", {}),),
     "lane": (
         (START_X, START_Y, "imu", dict(
             LINE_SETTINGS, base_speed=4.0, stop_on_acquire=True
@@ -67,7 +62,11 @@ MOTOR_KP = 2.0
 MOTOR_KI = 0.027
 MOTOR_LIMIT_V = 3.0
 BATTERY_REFERENCE_V = 7.65
+LEFT_ENCODER_POLARITY = -1
+RIGHT_ENCODER_POLARITY = 1
 WHEEL_CHECK_PULSE_MS = 600
+WHEEL_CHECK_MIN_TICKS = 20
+WHEEL_CHECK_IDLE_TICKS = 10
 
 
 def wait_for_b1(button):
@@ -90,6 +89,20 @@ def _imu_status(status):
     print("IMU", status)
 
 
+def _check_imu_signs(imu):
+    from math import degrees, pi
+
+    print("IMU sign check. Press and release B1, then slowly turn the chassis left by hand.")
+    wait_for_b1(Switch())
+    start_heading = imu.heading_rad()
+    start = ticks_ms()
+    while ticks_diff(ticks_ms(), start) < 5000:
+        heading_delta = (imu.heading_rad() - start_heading + pi) % (2 * pi) - pi
+        print("IMU delta %.1f deg, yaw rate %.1f deg/s" %
+              (degrees(heading_delta), degrees(imu.yaw_rate_rad_s())))
+        delay(200)
+
+
 def _motor_hardware():
     from MotorDriver import MotorDriver
     from EncoderDriver import EncoderDriver
@@ -101,8 +114,10 @@ def _motor_hardware():
                              left_pwm_timer, 1, polarity=1)
     right_motor = MotorDriver(Pin.cpu.B3, Pin.cpu.C11, Pin.cpu.C7,
                               right_pwm_timer, 2, polarity=1)
-    left_encoder = EncoderDriver(1, Pin.cpu.A8, Pin.cpu.A9, polarity=1)
-    right_encoder = EncoderDriver(3, Pin.cpu.B4, Pin.cpu.B5, polarity=1)
+    left_encoder = EncoderDriver(1, Pin.cpu.A8, Pin.cpu.A9,
+                                 polarity=LEFT_ENCODER_POLARITY)
+    right_encoder = EncoderDriver(3, Pin.cpu.B4, Pin.cpu.B5,
+                                  polarity=RIGHT_ENCODER_POLARITY)
     left_motor.battery_voltage = BATTERY_REFERENCE_V
     right_motor.battery_voltage = BATTERY_REFERENCE_V
     return left_motor, right_motor, left_encoder, right_encoder
@@ -111,28 +126,38 @@ def _motor_hardware():
 def _check_raised_wheels(left_motor, right_motor, left_encoder, right_encoder):
     print("Wheel check ready. Raise both wheels, then press and release blue USER B1.")
     wait_for_b1(Switch())
-    for name, motor in (("left", left_motor), ("right", right_motor)):
-        left_encoder.zero()
-        right_encoder.zero()
-        print("Wheel check driving", name, "forward")
-        try:
-            motor.enable()
-            applied = motor.set_voltage(-MOTOR_LIMIT_V)
-            start = ticks_ms()
-            while ticks_diff(ticks_ms(), start) < WHEEL_CHECK_PULSE_MS:
-                delay(10)
-                left_encoder.update()
-                right_encoder.update()
-        finally:
-            motor.disable()
-        print("Wheel check", name, "PWM command V", applied,
-              "encoder ticks L/R", left_encoder.get_position(), right_encoder.get_position())
-        delay(1000)
-    print("Wheel check complete")
+    passed = True
+    for index, (name, motor) in enumerate((("left", left_motor), ("right", right_motor))):
+        for direction, sign in (("forward", -1), ("reverse", 1)):
+            left_encoder.zero()
+            right_encoder.zero()
+            print("Wheel check driving", name, direction)
+            try:
+                motor.enable()
+                applied = motor.set_voltage(sign * MOTOR_LIMIT_V)
+                start = ticks_ms()
+                while ticks_diff(ticks_ms(), start) < WHEEL_CHECK_PULSE_MS:
+                    delay(10)
+                    left_encoder.update()
+                    right_encoder.update()
+            finally:
+                motor.disable()
+            ticks = left_encoder.get_position(), right_encoder.get_position()
+            print("Wheel check", name, direction, "PWM command V", applied,
+                  "encoder ticks L/R", *ticks)
+            if (sign * ticks[index] < WHEEL_CHECK_MIN_TICKS or
+                    abs(ticks[1 - index]) > WHEEL_CHECK_IDLE_TICKS):
+                print("Wheel check FAIL", name, direction,
+                      "(driven encoder sign, drive motion, or idle encoder)")
+                passed = False
+            delay(1000)
+    print("Wheel check encoder signs PASS" if passed else "Wheel check encoder signs FAIL")
+    return passed
 
 
-def _report_straight_failure(straight, gps):
-    if straight.failure_wheel_data is None:
+def _report_straight(straight, gps):
+    wheel_data = straight.last_drive_wheel_data
+    if wheel_data is None:
         return
     from math import degrees
 
@@ -145,8 +170,11 @@ def _report_straight_failure(straight, gps):
     print("Straight encoder delta ticks L/R",
           straight.previous_left_ticks - straight.start_left_ticks,
           straight.previous_right_ticks - straight.start_right_ticks)
-    print("Straight wheel data L/R: setpoint %.2f %.2f, measured %.2f %.2f, "
-          "observer %.2f %.2f rad/s, PWM command %.2f %.2f V" % straight.failure_wheel_data)
+    print("Last straight drive sample L/R: setpoint %.2f %.2f, measured %.2f %.2f, "
+          "observer %.2f %.2f rad/s, PWM command %.2f %.2f V" % wheel_data)
+    if straight.gps_endpoint_error_mm is not None:
+        print("Straight settled GPS error %.1f mm (limit %.1f mm)" %
+              (straight.gps_endpoint_error_mm, straight.allowable_error_mm))
 
 
 def main():
@@ -156,6 +184,8 @@ def main():
     if GPS_TEST == "wheels":
         _check_raised_wheels(*_motor_hardware())
         return
+    if GPS_TEST != "imu_signs" and GPS_TEST not in GPS_TEST_ROUTES:
+        raise ValueError("Unknown GPS test " + GPS_TEST)
 
     # Restore the board's profile or calibrate while the motors are asleep.
     _boot_heap("before IMU")
@@ -168,20 +198,13 @@ def main():
                          yaw_rate_sign=IMU_YAW_RATE_SIGN,
                          status_callback=_imu_status)
     _boot_heap("IMU ready")
-
-    if GPS_TEST == "lane":
-        from taskIMU import TaskIMU
-        _boot_heap("lane loaded")
+    if GPS_TEST == "imu_signs":
+        _check_imu_signs(imu)
+        return
 
     from taskmotor import MotorData, TaskMotor, MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
     _boot_heap("motor task loaded")
-    from taskturn import TaskTurn
     from observer import Observer, OBSERVER_PERIOD_MS
-    _boot_heap("turn and observer loaded")
-
-    from line_sensor import LineSensor, CHANNELS
-    from line_calibration import load_calibration
-    from taskline import TaskLine
     from taskwall import TaskWall, WallEventQueue
     from SwitchDriver import SwitchDriver
     from share import SharedData
@@ -189,9 +212,6 @@ def main():
 
     if MOTOR_PERIOD_MS != OBSERVER_PERIOD_MS:
         raise ValueError("Motor task period and observer design must match")
-    calibration = load_calibration("line_calibration.json", CHANNELS, min_span=10)
-    sensor = LineSensor(LINE_SENSOR_PINS, calibration["black"], calibration["white"])
-
     left_motor, right_motor, left_encoder, right_encoder = _motor_hardware()
     left_data = MotorData(allocate_capture=False)
     right_data = MotorData(allocate_capture=False)
@@ -213,19 +233,16 @@ def main():
     gps = GPS(imu, left_encoder, right_encoder, shared,
               waypoints=GPS_TEST_ROUTES[GPS_TEST],
               ticks_per_wheel_revolution=TICKS_PER_WHEEL_REVOLUTION,
-              map_y_sign=MAP_Y_SIGN, gate_radius_mm=GATE_RADIUS_MM)
-    line = TaskLine(sensor, left_data, right_data, calibration, shared,
-                    imu=imu, yaw_damping=LINE_YAW_DAMPING)
-    straight = TaskStraight(imu, left_encoder, right_encoder,
-                            left_data, right_data, gps, shared)
-    turn = TaskTurn(imu, left_data, right_data, shared)
-    behaviors = {"line": line, "straight": straight, "turn": turn}
+              map_y_sign=MAP_Y_SIGN, gate_radius_mm=GATE_RADIUS_MM,
+              recover_on_bumper=GPS_TEST == "wall")
+    behaviors = {}
+    straight = None
 
     bumper_pins = tuple(Pin(pin, Pin.IN, Pin.PULL_UP) for pin in WALL_SWITCH_PIN_IDS)
     bumper_events = WallEventQueue()
     switch_driver = SwitchDriver(bumper_events, bumper_pins)
     wall = TaskWall(switch_driver, bumper_events, shared, bumper_pins)
-    wall_led = LED(1)
+    wall_led = LED(1) if GPS_TEST == "wall" else None
 
     left_steps = left_motor_task.taskmotor_gen_fcn()
     right_steps = right_motor_task.taskmotor_gen_fcn()
@@ -234,22 +251,44 @@ def main():
         [MOTOR_PERIOD_MS, 0, right_steps],
         [WALL_TASK_PERIOD_MS, 0, wall.taskwall_gen_fcn()],
         [GPS_PERIOD_MS, 0, gps.taskgps_gen_fcn()],
-        [STEERING_PERIOD_MS, 0, line.taskline_gen_fcn()],
     ]
-    if GPS_TEST == "lane":
-        lane = TaskIMU(imu, line, left_data, right_data, shared)
-        behaviors["imu"] = lane
-        jobs.append([STEERING_PERIOD_MS, 0, lane.taskimu_gen_fcn()])
-    jobs.extend((
-        [STEERING_PERIOD_MS, 0, straight.taskstraight_gen_fcn()],
-        [STEERING_PERIOD_MS, 0, turn.taskturn_gen_fcn()],
-    ))
-
-    reported_line_warning = False
     try:
+        if GPS_TEST in ("straight", "wall"):
+            straight = TaskStraight(imu, left_encoder, right_encoder,
+                                    left_data, right_data, gps, shared)
+            behaviors["straight"] = straight
+            jobs.append([STEERING_PERIOD_MS, 0, straight.taskstraight_gen_fcn()])
+        if GPS_TEST in ("turn", "wall"):
+            from taskturn import TaskTurn
+
+            turn = TaskTurn(imu, left_data, right_data, shared)
+            behaviors["turn"] = turn
+            jobs.append([STEERING_PERIOD_MS, 0, turn.taskturn_gen_fcn()])
+        if GPS_TEST in ("line", "lane"):
+            from line_sensor import LineSensor, CHANNELS
+            from line_calibration import load_calibration
+            from taskline import TaskLine
+
+            calibration = load_calibration("line_calibration.json", CHANNELS, min_span=10)
+            sensor = LineSensor(LINE_SENSOR_PINS, calibration["black"], calibration["white"])
+            line = TaskLine(sensor, left_data, right_data, calibration, shared,
+                            imu=imu, yaw_damping=LINE_YAW_DAMPING)
+            # TaskIMU starts this same line task while following either tape.
+            jobs.append([STEERING_PERIOD_MS, 0, line.taskline_gen_fcn()])
+            if GPS_TEST == "line":
+                behaviors["line"] = line
+            else:
+                from taskIMU import TaskIMU
+
+                lane = TaskIMU(imu, line, left_data, right_data, shared)
+                behaviors["imu"] = lane
+                jobs.append([STEERING_PERIOD_MS, 0, lane.taskimu_gen_fcn()])
+
         _boot_heap("scheduler ready")
         print("GPS test", GPS_TEST, "ready. Press and release blue USER B1.")
-        if GPS_TEST == "route":
+        if GPS_TEST == "straight":
+            print("Launch at", MAP_ORIGIN_MM, "mm facing +X. Target", TRAVEL_TARGET_MM, "mm.")
+        if wall_led is not None:
             print("When the green LED lights, press and release the PC12 bumper.")
         wait_for_b1(Switch())
         wall.update()
@@ -260,7 +299,6 @@ def main():
         now = ticks_ms()
         for job in jobs:
             job[1] = now
-        wall_waiting = False
         while gps.running:
             for job in jobs:
                 period, due, task = job
@@ -269,14 +307,10 @@ def main():
                     next_due = ticks_add(due, period)
                     job[1] = next_due if ticks_diff(next_due, now) > 0 else ticks_add(now, period)
                     next(task)
-            if (gps.line_fallback_used and not reported_line_warning and
-                    not left_motor_task.closed_loop_enabled and
-                    not right_motor_task.closed_loop_enabled):
-                print(LINE_LOSS_WARNING)
-                reported_line_warning = True
-            if wall_waiting != (gps.action == "wall"):
-                wall_waiting = not wall_waiting
-                if wall_waiting:
+                    if not gps.running:
+                        break
+            if wall_led is not None:
+                if gps.action == "wall":
                     wall_led.on()
                 else:
                     wall_led.off()
@@ -288,18 +322,15 @@ def main():
         right_motor_task.stop()
         gps.stop("shutdown")
         wall.stop()
-        wall_led.off()
-        wall_led.off()
+        if wall_led is not None:
+            wall_led.off()
 
-    if gps.line_fallback_used and not reported_line_warning:
-        print(LINE_LOSS_WARNING)
     for event, action, x_mm, y_mm in gps.events:
         print("%s %s at (%.1f, %.1f) mm" % (event, action, x_mm, y_mm))
+    if straight is not None:
+        _report_straight(straight, gps)
     if gps.error:
         print("GPS test FAIL", gps.error)
-        _report_straight_failure(straight, gps)
-    elif gps.completed and gps.line_fallback_used:
-        print("GPS test COMPLETE", GPS_TEST, "(line fallback used)")
     elif gps.completed:
         print("GPS test PASS", GPS_TEST)
 

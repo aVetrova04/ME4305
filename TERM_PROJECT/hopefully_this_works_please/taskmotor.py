@@ -31,6 +31,8 @@ class MotorData:
 
         # Requested wheel velocity, in rad/s.
         self.velocity_setpoint = 0.0
+        self.brake_at_zero = False
+        self.drive_in_request_direction = False
         # Current encoder-derived wheel velocity, in rad/s.
         self.measured_speed_rad_s = 0.0
         self.estimated_speed_rad_s = 0.0
@@ -184,13 +186,21 @@ class TaskMotor:
         if requested == 0:
             if self.closed_loop_enabled:
                 self.motor.set_effort(0)
-                self.motor.disable()
-                self.closed_loop_enabled = False
+                if not self.shared.brake_at_zero:
+                    self.motor.disable()
+                    self.closed_loop_enabled = False
             self.controller.reset()
             applied_voltage_V = 0.0
         else:
             self.controller.set_kp(self.shared.kp)
-            self.controller.set_lim(self.shared.v_min, self.shared.v_max)
+            v_min, v_max = self.shared.v_min, self.shared.v_max
+            if self.shared.drive_in_request_direction:
+                # Clamp in the PI so its anti-windup uses the applied limits.
+                if requested < 0.0:
+                    v_min, v_max = min(0.0, v_min), min(0.0, v_max)
+                else:
+                    v_min, v_max = max(0.0, v_min), max(0.0, v_max)
+            self.controller.set_lim(v_min, v_max)
             self.controller.set_vel(requested)
             voltage_V = self.controller.update(self.shared.estimated_speed_rad_s)
             if not self.closed_loop_enabled:
@@ -344,6 +354,8 @@ class TaskMotor:
         self.closed_loop_enabled = False
         self.timing_active = False
         self.shared.velocity_setpoint = 0.0
+        self.shared.brake_at_zero = False
+        self.shared.drive_in_request_direction = False
         self.shared.limited_voltage_V = 0.0
         self.shared.capture_callback = None
         self.shared.run_deadline_us = None

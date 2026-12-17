@@ -29,7 +29,8 @@ class GPS:
                  waypoints=(), wheel_radius_m=DEFAULT_WHEEL_RADIUS_M,
                  ticks_per_wheel_revolution=1440,
                  forward_sign=DEFAULT_FORWARD_SIGN, origin_mm=MAP_ORIGIN_MM,
-                 map_y_sign=1, gate_radius_mm=15, timeout_ms=25_000):
+                 map_y_sign=1, gate_radius_mm=15, timeout_ms=25_000,
+                 recover_on_bumper=True):
         if wheel_radius_m <= 0 or ticks_per_wheel_revolution <= 0:
             raise ValueError("Wheel radius and ticks per revolution must be positive")
         if forward_sign not in (-1, 1) or map_y_sign not in (-1, 1):
@@ -49,6 +50,7 @@ class GPS:
         self.metres_per_tick = 2.0 * math.pi * wheel_radius_m / ticks_per_wheel_revolution
         self.gate_radius_mm = gate_radius_mm
         self.timeout_ms = timeout_ms
+        self.recover_on_bumper = recover_on_bumper
         self.waypoints = tuple(waypoints)
         for _, _, action, args in self.waypoints:
             if action not in shared.TASK_NAMES and action != "wall":
@@ -262,6 +264,8 @@ class GPS:
             if self.recovery is not None:
                 self._service_recovery(now)
             elif self.shared.wall:
+                if not self.recover_on_bumper:
+                    raise RuntimeError("PC12 bumper pressed during GPS test")
                 self._begin_recovery(now)
             elif self.action == "wall":
                 if ticks_diff(now, self.phase_ms) >= self.timeout_ms:

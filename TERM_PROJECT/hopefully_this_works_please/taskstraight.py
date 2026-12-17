@@ -22,13 +22,19 @@ class TaskStraight:
     YAW_DAMPING = 0.45
     CROSS_TRACK_KP = 1.5
     MAX_STEER_RAD_S = 2.0
+    MAX_STEER_FRACTION = 0.45
     MAX_HEADING_ERROR_RAD = math.radians(45.0)
+    OPPOSITE_FEEDBACK_RAD_S = 0.8
+    OPPOSITE_FEEDBACK_SAMPLES = 5
+    OVERSPEED_MARGIN_RAD_S = 2.0
+    OVERSPEED_SAMPLES = 3
 
     # Legacy relative moves use a final GPS sanity check.
     GPS_VERIFY_RADIUS_MM = 100.0
     GPS_SETTLE_TIMEOUT_MS = 700
     GPS_SETTLE_SPEED_RAD_S = 0.35
     GPS_SETTLE_SAMPLES = 4
+    STOP_LOOKAHEAD_S = 0.12
     MIN_TIMEOUT_MS = 8000
     TIMEOUT_MS_PER_MM = 25
 
@@ -46,6 +52,7 @@ class TaskStraight:
         self.state = self.S_WAIT
         self.error = None
         self.failure_wheel_data = None
+        self.last_drive_wheel_data = None
         self.stop_reason = None
         self.completed = False
 
@@ -172,6 +179,8 @@ class TaskStraight:
 
         self.target_gps_x_m = target_x
         self.target_gps_y_m = target_y
+        self.track_x = math.cos(gps_heading)
+        self.track_y = map_y_sign * math.sin(gps_heading)
 
         self.local_x_m = 0.0
         self.local_y_m = 0.0
@@ -181,12 +190,17 @@ class TaskStraight:
         self.settle_count = 0
         self.error = None
         self.failure_wheel_data = None
+        self.last_drive_wheel_data = None
         self.stop_reason = None
         self.completed = False
-        self.left_data.velocity_setpoint = 0.0
-        self.right_data.velocity_setpoint = 0.0
         self.running = True
         self.state = self.S_DRIVE
+        self.left_opposite_samples = 0
+        self.right_opposite_samples = 0
+        self.overspeed_samples = 0
+        self.left_data.drive_in_request_direction = True
+        self.right_data.drive_in_request_direction = True
+        self._zero_wheel_requests()
 
     def _update_local_odometry(self):
         """Integrate incremental wheel travel exactly as the GPS estimator does."""
@@ -219,12 +233,11 @@ class TaskStraight:
         self.progress_m = self.travel_sign * self.local_x_m
         return relative_heading
 
-    def _drive_control(self, relative_heading):
-        desired_m = self.desired_distance_mm / 1000.0
-        remaining_m = max(0.0, desired_m - self.progress_m)
-        speed = min(self.max_forward_speed_rad_s,
-                    max(self.MIN_FORWARD_SPEED_RAD_S,
-                        self.DISTANCE_KP * remaining_m))
+    def _drive_control(self, relative_heading, remaining_m):
+        speed = self.DISTANCE_KP * remaining_m
+        if self.use_map_target:
+            speed += self.MIN_FORWARD_SPEED_RAD_S
+        speed = min(self.max_forward_speed_rad_s, max(self.MIN_FORWARD_SPEED_RAD_S, speed))
 
         # Hold the starting heading and correct accumulated cross-track drift.
         heading_error = self._wrap_pi(-relative_heading)
@@ -237,47 +250,83 @@ class TaskStraight:
         steer = (self.HEADING_KP * heading_error -
                  self.YAW_DAMPING * yaw_rate -
                  self.travel_sign * self.CROSS_TRACK_KP * self.local_y_m)
-        steer = max(-self.MAX_STEER_RAD_S,
-                    min(self.MAX_STEER_RAD_S, steer))
+        # Preserve both wheel requests through a steering correction.
+        steer_limit = min(self.MAX_STEER_RAD_S, speed * self.MAX_STEER_FRACTION)
+        steer = max(-steer_limit, min(steer_limit, steer))
+        scale = min(1.0, self.max_forward_speed_rad_s / (speed + abs(steer)))
+        common = self.forward_sign * self.travel_sign * speed * scale
+        differential = -self.forward_sign * steer * scale
+        self.left_data.velocity_setpoint = common + differential
+        self.right_data.velocity_setpoint = common - differential
 
-        # Reverse travel flips common speed; differential steering keeps its sign.
-        base_request = -self.travel_sign * speed
-        left_request = base_request + steer
-        right_request = base_request - steer
+    def _check_wheel_direction(self, name, wheel, samples):
+        request = wheel.velocity_setpoint
+        speed = wheel.measured_speed_rad_s
+        voltage = getattr(wheel, "limited_voltage_V", 0.0)
+        # Count opposing motion only while PWM is driving in the requested direction.
+        if (request * voltage > 0.0 and request * speed < 0.0 and
+                abs(speed) >= self.OPPOSITE_FEEDBACK_RAD_S):
+            samples += 1
+            if samples >= self.OPPOSITE_FEEDBACK_SAMPLES:
+                raise RuntimeError(name + " wheel feedback opposes its command. "
+                                   "Check motor direction and encoder polarity.")
+            return samples
+        return 0
 
-        if self.travel_sign > 0:
-            left_request = max(-self.max_forward_speed_rad_s,
-                               min(0.0, left_request))
-            right_request = max(-self.max_forward_speed_rad_s,
-                                min(0.0, right_request))
-        else:
-            left_request = max(0.0, min(self.max_forward_speed_rad_s,
-                                        left_request))
-            right_request = max(0.0, min(self.max_forward_speed_rad_s,
-                                         right_request))
+    def _check_wheel_overspeed(self):
+        left_speed = self.left_data.measured_speed_rad_s
+        right_speed = self.right_data.measured_speed_rad_s
+        ceiling = self.max_forward_speed_rad_s + self.OVERSPEED_MARGIN_RAD_S
+        direction = self.forward_sign * self.travel_sign
+        if max(direction * left_speed, direction * right_speed) <= ceiling:
+            self.overspeed_samples = 0
+            return
+        self.overspeed_samples += 1
+        if self.overspeed_samples >= self.OVERSPEED_SAMPLES:
+            raise RuntimeError("Straight wheel overspeed (L %.2f, R %.2f rad/s)"
+                               % (left_speed, right_speed))
 
-        self.left_data.velocity_setpoint = left_request
-        self.right_data.velocity_setpoint = right_request
+    def _zero_wheel_requests(self, brake=False):
+        for wheel in (self.left_data, self.right_data):
+            wheel.velocity_setpoint = 0.0
+            wheel.brake_at_zero = brake
+
+    def _wheel_data(self):
+        left, right = self.left_data, self.right_data
+        return (
+            left.velocity_setpoint, right.velocity_setpoint,
+            left.measured_speed_rad_s, right.measured_speed_rad_s,
+            left.estimated_speed_rad_s, right.estimated_speed_rad_s,
+            getattr(left, "limited_voltage_V", 0.0),
+            getattr(right, "limited_voltage_V", 0.0),
+        )
 
     def _begin_settle(self):
-        self.left_data.velocity_setpoint = 0.0
-        self.right_data.velocity_setpoint = 0.0
+        self.last_drive_wheel_data = self._wheel_data()
+        self._zero_wheel_requests(brake=True)
         self.settle_start_ms = ticks_ms()
         self.settle_count = 0
         self.state = self.S_SETTLE
 
-    def _gps_error_mm(self):
+    def _gps_delta_m(self):
         if not self.gps.shared.gps_valid:
             raise RuntimeError("GPS became invalid before endpoint verification")
         gps_x, gps_y = self.gps.get_coordinates()
         if not self._finite(gps_x) or not self._finite(gps_y):
             raise RuntimeError("GPS returned a non-finite endpoint")
-        dx = gps_x - self.target_gps_x_m
-        dy = gps_y - self.target_gps_y_m
-        return 1000.0 * math.sqrt(dx * dx + dy * dy)
+        return self.target_gps_x_m - gps_x, self.target_gps_y_m - gps_y
+
+    def _gps_stop_lead_m(self, tolerance_m):
+        mean_speed = 0.5 * (self.left_data.measured_speed_rad_s +
+                            self.right_data.measured_speed_rad_s)
+        travel_speed = self.forward_sign * self.travel_sign * mean_speed * self.wheel_radius_m
+        # Leave a margin for the last encoder sample and for a low-speed stall.
+        return min(0.75 * tolerance_m,
+                   max(0.5 * tolerance_m, travel_speed * self.STOP_LOOKAHEAD_S))
 
     def _verify_gps_endpoint(self):
-        self.gps_endpoint_error_mm = self._gps_error_mm()
+        dx, dy = self._gps_delta_m()
+        self.gps_endpoint_error_mm = 1000.0 * math.sqrt(dx * dx + dy * dy)
         radius_mm = self.allowable_error_mm if self.use_map_target else self.GPS_VERIFY_RADIUS_MM
         if self.gps_endpoint_error_mm > radius_mm:
             raise RuntimeError(
@@ -288,8 +337,9 @@ class TaskStraight:
 
     def _release(self):
         self.go = False
-        self.left_data.velocity_setpoint = 0.0
-        self.right_data.velocity_setpoint = 0.0
+        self._zero_wheel_requests()
+        self.left_data.drive_in_request_direction = False
+        self.right_data.drive_in_request_direction = False
         self.running = False
         if self.shared is not None:
             self.shared.complete_task("straight")
@@ -297,16 +347,9 @@ class TaskStraight:
     def _fail(self, reason):
         try:
             if self.running:
-                left = self.left_data
-                right = self.right_data
-                self.failure_wheel_data = (
-                    left.velocity_setpoint, right.velocity_setpoint,
-                    getattr(left, "measured_speed_rad_s", 0.0),
-                    getattr(right, "measured_speed_rad_s", 0.0),
-                    left.estimated_speed_rad_s, right.estimated_speed_rad_s,
-                    getattr(left, "limited_voltage_V", 0.0),
-                    getattr(right, "limited_voltage_V", 0.0),
-                )
+                if self.state == self.S_DRIVE:
+                    self.last_drive_wheel_data = self._wheel_data()
+                self.failure_wheel_data = self.last_drive_wheel_data
         finally:
             self._release()
             self.state = self.S_ERROR
@@ -337,24 +380,33 @@ class TaskStraight:
 
             relative_heading = self._update_local_odometry()
             if self.state == self.S_DRIVE:
-                desired_m = self.desired_distance_mm / 1000.0
+                self._check_wheel_overspeed()
+                self.left_opposite_samples = self._check_wheel_direction(
+                    "Left", self.left_data, self.left_opposite_samples)
+                self.right_opposite_samples = self._check_wheel_direction(
+                    "Right", self.right_data, self.right_opposite_samples)
                 tolerance_m = self.allowable_error_mm / 1000.0
                 if self.use_map_target:
-                    reached = self._gps_error_mm() <= self.allowable_error_mm
-                    if not reached and self.progress_m > desired_m + tolerance_m:
+                    dx, dy = self._gps_delta_m()
+                    remaining_m = self.travel_sign * (dx * self.track_x + dy * self.track_y)
+                    in_radius = dx * dx + dy * dy <= tolerance_m ** 2
+                    if remaining_m <= 0 and not in_radius:
                         raise RuntimeError("Passed the GPS target outside its stopping radius")
+                    reached = in_radius and remaining_m <= self._gps_stop_lead_m(tolerance_m)
                 else:
-                    reached = self.progress_m >= desired_m - tolerance_m
+                    remaining_m = self.desired_distance_mm / 1000.0 - self.progress_m
+                    reached = remaining_m <= tolerance_m
                 if reached:
                     self._begin_settle()
                 else:
-                    self._drive_control(relative_heading)
+                    self._drive_control(relative_heading, remaining_m)
 
             elif self.state == self.S_SETTLE:
-                left_speed = abs(float(self.left_data.estimated_speed_rad_s))
-                right_speed = abs(float(self.right_data.estimated_speed_rad_s))
-                if (left_speed <= self.GPS_SETTLE_SPEED_RAD_S and
-                        right_speed <= self.GPS_SETTLE_SPEED_RAD_S):
+                peak_speed = max(abs(self.left_data.measured_speed_rad_s),
+                                 abs(self.right_data.measured_speed_rad_s),
+                                 abs(self.left_data.estimated_speed_rad_s),
+                                 abs(self.right_data.estimated_speed_rad_s))
+                if peak_speed <= self.GPS_SETTLE_SPEED_RAD_S:
                     self.settle_count += 1
                 else:
                     self.settle_count = 0
