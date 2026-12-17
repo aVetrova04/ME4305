@@ -34,6 +34,7 @@ class MotorData:
 
         # Requested wheel velocity, in rad/s.
         self.velocity_setpoint = 0.0
+        self.velocity_slew_rad_s2 = 0.0   # Optional acceleration limit.
         self.brake_at_zero = False
         self.drive_in_request_direction = False
         # Current encoder-derived wheel velocity, in rad/s.
@@ -105,6 +106,7 @@ class TaskMotor:
         self.next_sample_us = 0
         self.next_trial_us = 0
         self.closed_loop_enabled = False
+        self.ramped_setpoint_rad_s = 0.0
         self.filtered_speed_rad_s = 0.0
         self.feedback_sample_us = None
         self.timing_active = False
@@ -124,6 +126,7 @@ class TaskMotor:
         self.controller.reset()
         self.shared.measured_speed_rad_s = 0.0
         self.shared.estimated_speed_rad_s = 0.0
+        self.ramped_setpoint_rad_s = 0.0
         self.filtered_speed_rad_s = 0.0
         self.feedback_sample_us = None
 
@@ -198,6 +201,7 @@ class TaskMotor:
         # Use the current estimate, then advance the observer after applying voltage.
         requested = self.shared.velocity_setpoint
         if requested == 0:
+            self.ramped_setpoint_rad_s = 0.0
             if self.closed_loop_enabled:
                 self.motor.set_effort(0)
                 if not self.shared.brake_at_zero:
@@ -206,6 +210,16 @@ class TaskMotor:
             self.controller.reset()
             applied_voltage_V = 0.0
         else:
+            slew = self.shared.velocity_slew_rad_s2
+            if slew > 0.0:
+                previous = self.ramped_setpoint_rad_s
+                if previous * requested < 0.0:
+                    previous = 0.0
+                    self.controller.reset()
+                # A missed deadline must not turn into a large setpoint jump.
+                step = slew * min(dt_us, 2 * MOTOR_PERIOD_MS * 1000) / 1_000_000
+                requested = previous + max(-step, min(step, requested - previous))
+            self.ramped_setpoint_rad_s = requested
             self.controller.set_kp(self.shared.kp)
             v_min, v_max = self.shared.v_min, self.shared.v_max
             feedback = self.shared.estimated_speed_rad_s
@@ -372,6 +386,7 @@ class TaskMotor:
         self.closed_loop_enabled = False
         self.timing_active = False
         self.shared.velocity_setpoint = 0.0
+        self.ramped_setpoint_rad_s = 0.0
         self.filtered_speed_rad_s = 0.0
         self.feedback_sample_us = None
         self.shared.brake_at_zero = False

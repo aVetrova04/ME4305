@@ -46,6 +46,7 @@ IMU_LINE_RADIUS_MM = 10
 IMU_LINE_TIMEOUT_MS = 55_000
 IMU_LINE_MOTOR_KP = 2.0
 IMU_LINE_MOTOR_KI = 0.018
+IMU_LINE_WHEEL_SLEW_RAD_S2 = 6.0
 IMU_LINE_HEADING_RAD = 3.141592653589793  # Launch facing decreasing map X.
 START_X, START_Y = MAP_ORIGIN_MM
 TRAVEL_TARGET_MM = (START_X + 80, START_Y)
@@ -332,6 +333,8 @@ def main():
     for data in (left_data, right_data):
         data.kp = IMU_LINE_MOTOR_KP if imu_line else MOTOR_KP
         data.ki = IMU_LINE_MOTOR_KI if imu_line else MOTOR_KI
+        if imu_line:
+            data.velocity_slew_rad_s2 = IMU_LINE_WHEEL_SLEW_RAD_S2
         data.v_min = -MOTOR_LIMIT_V
         data.v_max = MOTOR_LIMIT_V
     left_motor_task = TaskMotor(
@@ -404,6 +407,7 @@ def main():
                   "facing -X toward", IMU_LINE_TARGET_MM, "mm.")
             print("Line wheel PI Kp %.2f Ki %.3f, time limit %d s" %
                   (IMU_LINE_MOTOR_KP, IMU_LINE_MOTOR_KI, IMU_LINE_TIMEOUT_MS // 1000))
+            print("Line wheel setpoint slew %.1f rad/s^2" % IMU_LINE_WHEEL_SLEW_RAD_S2)
         if wall_led is not None:
             print("When the green LED lights, press and release the PC12 bumper.")
         wait_for_b1(Switch())
@@ -413,6 +417,9 @@ def main():
         next(left_steps)
         next(right_steps)
         gps.start(behaviors)
+        if imu_line:
+            left_motor_task.start_timing()
+            right_motor_task.start_timing()
 
         now = ticks_ms()
         for job in jobs:
@@ -462,6 +469,9 @@ def main():
         print("Line driving time %.1f s" % (line.elapsed_ms / 1000))
         print("Line last QTR centroid mm", line.centroid_mm,
               "peak", getattr(line.sensor, "peak_weight", None))
+        print("Motor loop worst gap L/R %.1f / %.1f ms, gaps >=15 ms %d / %d" %
+              (left_motor_task.max_gap_us / 1000, right_motor_task.max_gap_us / 1000,
+               left_motor_task.gaps_at_least_15ms, right_motor_task.gaps_at_least_15ms))
         if hasattr(gps, "line_travel_m"):
             print("Line travel %.1f mm, yaw IMU %+.1f deg, wheels %+.1f deg (140 mm track)" %
                   (gps.line_travel_m * 1000, degrees(gps.line_imu_yaw_rad),
