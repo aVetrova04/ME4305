@@ -6,18 +6,21 @@ import sys
 from pyb import Pin, Timer, I2C, Switch, delay
 from time import ticks_diff, ticks_ms
 
-# Other modes are "cp2", "cage" (start at CP2), and "full".
-TEST_SEGMENT = "launch_to_cage"
+# Other modes are "cp2", "cage" (start at CP2), and "launch_to_cage".
+TEST_SEGMENT = "full"
 
-# MicroPython compiles source modules on import. Load the larger modules
-# before hardware setup uses heap. Keep the line modules in the import cache
-# so they can be released at CP2 before loading the cage tasks.
+# Compile the bumper task before loading navigation, while the heap is clear.
 gc.collect()
+from taskwall import TaskWall, WallEventQueue
+gc.collect()
+from SwitchDriver import SwitchDriver
+gc.collect()
+# Keep line modules in the import cache until the first tape phase completes.
 if TEST_SEGMENT != "cage":
     import taskIMU
     del taskIMU
     gc.collect()
-from GPS import (CAGE_TEST_WAYPOINTS, CP1_TEST_WAYPOINTS, CP2, CP2_TEST_WAYPOINTS,
+from GPS import (CAGE_TEST_WAYPOINTS, CP2, CP2_TEST_WAYPOINTS,
                  GPS, GPS_PERIOD_MS, LAUNCH_TO_CAGE_WAYPOINTS, MAP_ORIGIN_MM, TRACK_WAYPOINTS)
 gc.collect()
 if TEST_SEGMENT != "cage":
@@ -102,7 +105,7 @@ def _attach_line(gps, left_data, right_data, shared, behaviors, steering_steps):
     return line
 
 
-def _attach_cage(gps, left_data, right_data, shared, behaviors, steering_steps):
+def _attach_motion(gps, left_data, right_data, shared, behaviors, steering_steps):
     gc.collect()
     from taskstraight import TaskStraight
     gc.collect()
@@ -112,7 +115,15 @@ def _attach_cage(gps, left_data, right_data, shared, behaviors, steering_steps):
     turn = TaskTurn(gps, left_data, right_data, shared)
     behaviors.update(straight=straight, turn=turn)
     steering_steps.update(straight=straight.taskstraight_gen_fcn(), turn=turn.taskturn_gen_fcn())
-    return turn
+
+
+def _phase_end(route, start):
+    """Group consecutive tape rows or motion rows for staged imports."""
+    uses_tape = route[start][0] == "imu"
+    end = start + 1
+    while end < len(route) and (route[end][0] == "imu") == uses_tape:
+        end += 1
+    return end
 
 
 def main():
@@ -123,20 +134,18 @@ def main():
         raise ValueError("Unknown test segment")
     gc.collect()
     from IMU_calibration import initialize_imu
-    gc.collect()
-    if not cage_only:
-        import line_calibration
-        del line_calibration
-        gc.collect()
-    from SwitchDriver import SwitchDriver
-    gc.collect()
-    from taskwall import TaskWall, WallEventQueue
-
     Pin(Pin.cpu.C6, Pin.OUT_PP, value=0)
     Pin(Pin.cpu.C7, Pin.OUT_PP, value=0)
     i2c = I2C(2, I2C.MASTER, baudrate=100_000)
     gc.collect()
     imu = initialize_imu(i2c, heading_sign=IMU_HEADING_SIGN, yaw_rate_sign=IMU_YAW_RATE_SIGN)
+    del initialize_imu
+    sys.modules.pop("IMU_calibration", None)
+    gc.collect()
+    if not cage_only:
+        import line_calibration
+        del line_calibration
+        gc.collect()
     left, right, left_enc, right_enc = _motor_hardware()
     left_obs = Observer(left_enc, TICKS_PER_WHEEL_REVOLUTION)
     right_obs = Observer(right_enc, TICKS_PER_WHEEL_REVOLUTION)
@@ -146,23 +155,26 @@ def main():
 
     shared = SharedData()
     if cage_only:
-        waypoints = CAGE_TEST_WAYPOINTS
-    elif cp2_only or launch_to_cage:
-        waypoints = CP1_TEST_WAYPOINTS
+        route = CAGE_TEST_WAYPOINTS
+    elif cp2_only:
+        route = CP2_TEST_WAYPOINTS
+    elif launch_to_cage:
+        route = LAUNCH_TO_CAGE_WAYPOINTS
     else:
-        waypoints = TRACK_WAYPOINTS
+        route = TRACK_WAYPOINTS
     origin_mm = CP2 if cage_only else MAP_ORIGIN_MM
+    phase_end = _phase_end(route, 0)
+    uses_tape = route[0][0] == "imu"
     gps = GPS(imu, left_obs, right_obs, shared, (left_data, right_data),
-              waypoints=waypoints, origin_mm=origin_mm, recover_on_wall=not cp2_only,
-              recover_unexpected_wall=not (cage_only or launch_to_cage))
+              waypoints=route[:phase_end], origin_mm=origin_mm, recover_on_wall=not cp2_only,
+              recover_unexpected_wall=False)
     line = None
-    turn = None
     behaviors = {}
     steering_steps = {}
-    if not (cp2_only or launch_to_cage):
-        turn = _attach_cage(gps, left_data, right_data, shared, behaviors, steering_steps)
-    if not cage_only:
+    if uses_tape:
         line = _attach_line(gps, left_data, right_data, shared, behaviors, steering_steps)
+    else:
+        _attach_motion(gps, left_data, right_data, shared, behaviors, steering_steps)
 
     pin = Pin(WALL_SWITCH_PIN, Pin.IN, Pin.PULL_UP)
     queue = WallEventQueue()
@@ -214,6 +226,8 @@ def main():
             print("Launch through CP2 to cage wall recovery test")
         elif cp2_only:
             print("CP2 segment test")
+        else:
+            print("Full course through cage, circle and CP8")
         print("Launch at", origin_mm, "mm facing +X. Press and release USER B1.")
         wait_for_b1(Switch())
         wall.update()
@@ -226,19 +240,31 @@ def main():
         free_before_run = gc.mem_free()
         start_ms = ticks_ms()
         scheduler.run(gps)
-        if (cp2_only or launch_to_cage) and gps.completed:
+        while gps.completed and gps.index < len(route):
             left_task.stop()
             right_task.stop()
-            del steering_steps["imu"]
-            del behaviors["imu"]
-            line = None
-            for name in ("taskIMU", "line_sensor", "line_calibration"):
+            steering_steps.clear()
+            behaviors.clear()
+            if uses_tape:
+                line = None
+                old_modules = ("taskIMU", "line_sensor", "line_calibration")
+            else:
+                old_modules = ("taskstraight", "taskturn")
+            for name in old_modules:
                 sys.modules.pop(name, None)
-            turn = _attach_cage(gps, left_data, right_data, shared, behaviors, steering_steps)
+            uses_tape = route[gps.index][0] == "imu"
+            phase_end = _phase_end(route, gps.index)
+            if uses_tape:
+                line = _attach_line(gps, left_data, right_data, shared, behaviors, steering_steps)
+            else:
+                _attach_motion(gps, left_data, right_data, shared, behaviors, steering_steps)
             wall.update()
-            gps.continue_route(CP2_TEST_WAYPOINTS if cp2_only else LAUNCH_TO_CAGE_WAYPOINTS)
+            gps.continue_route(route[:phase_end])
             gc.collect()
-            print("CP1 handoff. Free heap before straight crossing", gc.mem_free())
+            if gps.index == len(CP2_TEST_WAYPOINTS) and not cage_only:
+                print("CP2 handoff. Free heap before cage", gc.mem_free())
+            else:
+                print("Route handoff before row %d. Free heap %d" % (gps.index + 1, gc.mem_free()))
             last_steer_ms = last_pose_ms = None
             scheduler.run(gps)
     except KeyboardInterrupt:
@@ -256,7 +282,7 @@ def main():
     gc.collect()
     x, y = gps.get_coordinates()
     if gps.error is not None:
-        behavior = gps.waypoints[gps.index][0] if gps.index < len(gps.waypoints) else "finish"
+        behavior = route[gps.index][0] if gps.index < len(route) else "finish"
         print("Course stopped at row %d (%s), pose (%.1f, %.1f) mm" %
               (gps.index + 1, behavior, 1000 * x, 1000 * y))
         if isinstance(gps.error, Exception):
@@ -271,13 +297,13 @@ def main():
         print("Course complete at (%.1f, %.1f) mm" % (1000 * x, 1000 * y))
     else:
         print("Course exited without a completion flag")
-    if (cage_only or launch_to_cage) and gps.wall_contact_m is not None:
+    if start_ms is not None and gps.wall_contact_m is not None:
         contact_x, contact_y = gps.wall_contact_m
         print("PC12 contact at (%.1f, %.1f) mm" % (1000 * contact_x, 1000 * contact_y))
         if gps.wall_backup_mm is not None:
             print("Wall backup %.1f mm" % gps.wall_backup_mm)
-        if gps.completed:
-            print("Wall turn %.2f deg CCW" % (turn.turn_progress_rad * 57.29578))
+        if gps.wall_turn_deg is not None:
+            print("Wall turn %.2f deg CCW" % gps.wall_turn_deg)
     if line is not None and (line_state == line.DEPART or line_state == line.TURN_BACK):
         phase = "departure" if line_state == line.DEPART else (
             "return scan" if line.return_scan else "target approach")

@@ -65,7 +65,8 @@ class TaskTurn:
 
     def start(self, desired_angle_deg,
               max_wheel_speed_rad_s=DEFAULT_MAX_WHEEL_SPEED_RAD_S,
-              timeout_ms=None):
+              timeout_ms=None, angle_tolerance_deg=None,
+              trim_pulse_ms=TRIM_PULSE_MS, trim_brake_ms=TRIM_BRAKE_MS):
         """Begin a relative turn; positive degrees rotate CCW/left."""
         desired_angle_deg = float(desired_angle_deg)
         max_wheel_speed_rad_s = abs(float(max_wheel_speed_rad_s))
@@ -79,6 +80,14 @@ class TaskTurn:
             raise RuntimeError("Turn task is already running")
         if timeout_ms is not None and int(timeout_ms) <= 0:
             raise ValueError("Turn timeout must be positive")
+        trim_pulse_ms, trim_brake_ms = int(trim_pulse_ms), int(trim_brake_ms)
+        if trim_pulse_ms <= 0 or trim_brake_ms <= 0:
+            raise ValueError("Turn trim timings must be positive")
+        angle_tolerance_rad = self.ANGLE_TOLERANCE_RAD
+        if angle_tolerance_deg is not None:
+            angle_tolerance_rad = math.radians(float(angle_tolerance_deg))
+            if not self._finite(angle_tolerance_rad) or angle_tolerance_rad <= 0:
+                raise ValueError("Turn angle tolerance must be finite and positive")
 
         heading = float(self.imu.heading_rad())
         if not self._finite(heading):
@@ -91,6 +100,9 @@ class TaskTurn:
         self.turn_progress_rad = 0.0
         self.heading_previous_rad = heading
         self.max_wheel_speed_rad_s = max_wheel_speed_rad_s
+        self.angle_tolerance_rad = angle_tolerance_rad
+        self.trim_pulse_ms = trim_pulse_ms
+        self.trim_brake_ms = trim_brake_ms
         self.start_ms = ticks_ms()
         if timeout_ms is None:
             timeout_ms = max(
@@ -131,9 +143,9 @@ class TaskTurn:
     def _trim_command(self, now, heading_error, wheel_speed, yaw_rate, brake):
         """Give stiction one bounded pulse, then let the chassis stop."""
         if self.trim_started_ms is not None:
-            if brake or ticks_diff(now, self.trim_started_ms) >= self.TRIM_PULSE_MS:
+            if brake or ticks_diff(now, self.trim_started_ms) >= self.trim_pulse_ms:
                 self.trim_started_ms = None
-                self.trim_brake_until_ms = ticks_add(now, self.TRIM_BRAKE_MS)
+                self.trim_brake_until_ms = ticks_add(now, self.trim_brake_ms)
         elif not brake and self.trim_brake_until_ms is None:
             if (wheel_speed <= self.SETTLE_WHEEL_SPEED_RAD_S and
                     abs(yaw_rate) <= self.SETTLE_YAW_RATE_RAD_S):
@@ -205,7 +217,7 @@ class TaskTurn:
                     abs(self.desired_angle_rad) + self.MAX_OVERSHOOT_RAD):
                 raise RuntimeError("Turn exceeded the allowed rotation envelope")
 
-            in_tolerance = abs(heading_error) <= self.ANGLE_TOLERANCE_RAD
+            in_tolerance = abs(heading_error) <= self.angle_tolerance_rad
             approaching = heading_error * yaw_rate > 0
             brake_early = approaching and abs(heading_error) <= abs(yaw_rate) * self.BRAKE_LOOKAHEAD_S
             wheel_speed = max(abs(self.left_data.measured_speed_rad_s),

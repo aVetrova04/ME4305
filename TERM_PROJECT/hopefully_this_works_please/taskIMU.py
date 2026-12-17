@@ -16,6 +16,7 @@ class TaskIMU:
     LANE_SPEED_RAD_S = 4.0
     CRUISE_RAD_S = 8.0
     KP_LINE = -0.065
+    CENTROID_DEADBAND_MM = 6.5
     MAX_CORRECTION_RAD_S = 1.2
     YAW_DAMPING = 0.20
     LINE_MOTOR_KI = 0.018
@@ -36,6 +37,7 @@ class TaskIMU:
     SEARCH_INNER_M = 0.160
     WHITE_CONFIRM_SAMPLES = 3
     TARGET_REACQUIRE_MIN_M = 0.13
+    TARGET_PEAK_WITHOUT_WHITE = 0.20
     TARGET_ALIGN_MAX_RAD = 0.35
     TARGET_CONFIRM_SAMPLES = 3
     LAUNCH_HEADING_LIMIT_RAD = 0.15
@@ -65,9 +67,16 @@ class TaskIMU:
         self.yaw_damping = self.YAW_DAMPING
 
     def start(self, lane_change=False, lane_direction=LANE_DIRECTION, depart_at_mm=None,
-              reacquire_at_y_mm=None):
+              reacquire_at_y_mm=None, centroid_deadband_mm=CENTROID_DEADBAND_MM,
+              cruise_rad_s=None):
         if self.running or lane_direction not in (-1, 1):
             raise ValueError("Invalid line-follow request")
+        if not isfinite(centroid_deadband_mm) or centroid_deadband_mm < 0:
+            raise ValueError("Invalid line-follow deadband")
+        if cruise_rad_s is None:
+            cruise_rad_s = self.LANE_SPEED_RAD_S if lane_change else self.CRUISE_RAD_S
+        if not isfinite(cruise_rad_s) or cruise_rad_s <= 0:
+            raise ValueError("Invalid line-follow cruise speed")
         self.depart_gate_m = None
         self.reacquire_y_m = None
         if reacquire_at_y_mm is not None:
@@ -89,12 +98,13 @@ class TaskIMU:
         if not self.shared.begin_task("imu"):
             raise RuntimeError("Another behavior owns the wheel requests")
         self.running = True
+        self.centroid_deadband_mm = centroid_deadband_mm
         self.error = None
         self.stop_reason = None
         self.on_line = False
         self.lane_direction = lane_direction
         self.start_ms = ticks_ms()
-        self.cruise_speed = self.LANE_SPEED_RAD_S if lane_change else self.CRUISE_RAD_S
+        self.cruise_speed = cruise_rad_s
         self.base_speed = self.cruise_speed
         self.filtered_centroid = None
         self.filtered_yaw_rate = 0.0
@@ -197,9 +207,13 @@ class TaskIMU:
         if in_capture_zone:
             self.search_peak = max(self.search_peak, self.sensor.peak_weight)
 
-        # A robust centroid can qualify on a single edge sensor. Wait until
-        # the launch tape is cleared and the robot is aligned to capture it.
-        if (in_capture_zone and self.cleared_start_line and
+        # GPS separation can establish that the launch tape is behind us
+        # even when weak reflections prevented a clean white interval.
+        separated = self.cleared_start_line or (
+            self.reacquire_y_m is not None and lateral_travel >= self.TARGET_REACQUIRE_MIN_M
+            and self.sensor.peak_weight >= self.TARGET_PEAK_WITHOUT_WHITE
+        )
+        if (in_capture_zone and separated and
                 abs(relative_heading) <= self.TARGET_ALIGN_MAX_RAD and centroid is not None):
             self.target_count += 1
         else:
@@ -309,7 +323,7 @@ class TaskIMU:
             centroid_change = 0.4 * (centroid - self.filtered_centroid)
             self.filtered_centroid += centroid_change
         error = self.filtered_centroid
-        deadband = 6.5
+        deadband = self.centroid_deadband_mm
         error = max(0.0, error - deadband) + min(0.0, error + deadband)
         yaw_rate = self.gps.yaw_rate_rad_s()
         if not isfinite(yaw_rate):
