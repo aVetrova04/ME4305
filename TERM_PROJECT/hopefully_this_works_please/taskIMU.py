@@ -131,6 +131,11 @@ class TaskIMU:
     def limit_line_speed(self, speed):
         self.base_speed = min(self.cruise_speed, speed)
 
+    def read_stopped_tape(self):
+        """Check for tape during the GPS handoff without requesting motion."""
+        self.sensor.robust_centroid = True
+        return self.sensor.update() is not None and self.sensor.peak_weight >= 0.20
+
     def stop(self, reason="operator", brake=False):
         self.running = False
         self.on_line = False
