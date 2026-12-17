@@ -122,7 +122,8 @@ class TaskMotor:
         """Zero the measured and estimated displacement at the same point."""
 
         self.encoder.zero()
-        self.observer.reset()
+        if self.observer is not None:
+            self.observer.reset()
         self.controller.reset()
         self.shared.measured_speed_rad_s = 0.0
         self.shared.estimated_speed_rad_s = 0.0
@@ -188,8 +189,6 @@ class TaskMotor:
         self.shared.measured_speed_rad_s = (
             self.encoder.get_velocity() * 2 * math.pi / TICKS_PER_WHEEL_REVOLUTION
         )
-        displacement_rad = self.observer.get_displacement_rad()
-        self.shared.estimated_speed_rad_s = self.observer.get_velocity_rad_s()
         dt_us = MOTOR_PERIOD_MS * 1000
         if self.feedback_sample_us is not None:
             dt_us = max(1, ticks_diff(now_us, self.feedback_sample_us))
@@ -197,6 +196,11 @@ class TaskMotor:
         alpha = dt_us / (ENCODER_FILTER_MS * 1000 + dt_us)
         measured = self.shared.measured_speed_rad_s
         self.filtered_speed_rad_s += alpha * (measured - self.filtered_speed_rad_s)
+        if self.observer is None:
+            self.shared.estimated_speed_rad_s = self.filtered_speed_rad_s
+        else:
+            displacement_rad = self.observer.get_displacement_rad()
+            self.shared.estimated_speed_rad_s = self.observer.get_velocity_rad_s()
 
         # Use the current estimate, then advance the observer after applying voltage.
         requested = self.shared.velocity_setpoint
@@ -229,9 +233,10 @@ class TaskMotor:
                     v_min, v_max = min(0.0, v_min), min(0.0, v_max)
                 else:
                     v_min, v_max = max(0.0, v_min), max(0.0, v_max)
-                blend = (abs(requested) - LOW_SPEED_RAD_S) / (OBSERVER_SPEED_RAD_S - LOW_SPEED_RAD_S)
-                blend = min(1.0, max(0.0, blend))
-                feedback = self.filtered_speed_rad_s + blend * (feedback - self.filtered_speed_rad_s)
+                if self.observer is not None:
+                    blend = (abs(requested) - LOW_SPEED_RAD_S) / (OBSERVER_SPEED_RAD_S - LOW_SPEED_RAD_S)
+                    blend = min(1.0, max(0.0, blend))
+                    feedback = self.filtered_speed_rad_s + blend * (feedback - self.filtered_speed_rad_s)
             self.controller.set_lim(v_min, v_max)
             self.controller.set_vel(requested)
             voltage_V = self.controller.update(feedback)
@@ -245,7 +250,8 @@ class TaskMotor:
         # Log the current estimate before updating it for the next tick.
         if self.shared.capture_callback is not None:
             self.shared.capture_callback(now_us, self.shared)
-        self.observer.update(applied_voltage_V, displacement_rad)
+        if self.observer is not None:
+            self.observer.update(applied_voltage_V, displacement_rad)
 
         if self.timing_active:
             self.record_timing(now_us)

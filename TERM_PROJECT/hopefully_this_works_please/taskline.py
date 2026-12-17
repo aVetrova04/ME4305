@@ -126,14 +126,16 @@ class TaskLine:
             centroid_change = 0.4 * (centroid - self.filtered_centroid)
             self.filtered_centroid += centroid_change
         error = self.filtered_centroid
-        deadband = 0.9
+        #optimal deadband
+        deadband = 6.5
         error = max(0.0, error - deadband) + min(0.0, error + deadband)
         yaw_rate = self.imu.yaw_rate_rad_s() if self.imu is not None else 0.0
         if not isfinite(yaw_rate):
             raise ValueError("Invalid IMU yaw rate during line follow")
         self.filtered_yaw_rate += 0.35 * (yaw_rate - self.filtered_yaw_rate)
         projected_offset = self.filtered_centroid + 2.0 * centroid_change
-        offset_edge = (max(abs(centroid), abs(projected_offset)) - 1.5) / 5.0
+        #optimal subtrahend
+        offset_edge = (max(abs(centroid), abs(projected_offset)) - 2.9) / 5.0
         yaw_edge = (abs(self.filtered_yaw_rate) - 0.15) / 0.40
         edge = min(1.0, max(0.0, offset_edge, yaw_edge))
         # Enter bend speed promptly and return to cruise gradually.
