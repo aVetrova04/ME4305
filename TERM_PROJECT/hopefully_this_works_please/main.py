@@ -20,7 +20,7 @@ _boot_heap("navigation loaded")
 
 
 # Select one GPS behavior per reset. "wheels" and "imu_signs" are bench checks.
-GPS_TEST = "straight"
+GPS_TEST = "turn"
 MAP_Y_SIGN = 1                 # +1 when physical left from launch increases map Y
 IMU_HEADING_SIGN = -1          # Convert BNO055 clockwise Euler heading to CCW.
 IMU_YAW_RATE_SIGN = 1          # Confirm yaw rate is positive during a physical CCW turn
@@ -29,6 +29,9 @@ LINE_SETTINGS = {"base_speed": 2.5, "kp_line": 0.12, "max_correction": 1.2}
 LINE_YAW_DAMPING = 0.35
 START_X, START_Y = MAP_ORIGIN_MM
 TRAVEL_TARGET_MM = (START_X + 80, START_Y)
+TURN_TEST_ANGLES_DEG = (90, 0, 0, 0)
+TURN_TEST_ANGLE_DEG = None     # Set one angle for a single turn. Positive is CW.
+TURN_TEST_SIGN = -1            # Convert test input (CW positive) to CCW-positive heading.
 GPS_TEST_ROUTES = {
     "straight": (
         (START_X, START_Y, "straight", {
@@ -38,7 +41,9 @@ GPS_TEST_ROUTES = {
     "line": (
         (START_X, START_Y, "line", dict(LINE_SETTINGS, until_mm=TRAVEL_TARGET_MM)),
     ),
-    "turn": ((START_X, START_Y, "turn", {"desired_angle_deg": 90}),),
+    "turn": tuple((START_X, START_Y, "turn", {"desired_angle_deg": TURN_TEST_SIGN * angle})
+                  for angle in (TURN_TEST_ANGLES_DEG if TURN_TEST_ANGLE_DEG is None
+                                else (TURN_TEST_ANGLE_DEG,)) if angle != 0),
     "wall": ((START_X, START_Y, "wall", {}),),
     "lane": (
         (START_X, START_Y, "imu", dict(
@@ -186,6 +191,8 @@ def main():
         return
     if GPS_TEST != "imu_signs" and GPS_TEST not in GPS_TEST_ROUTES:
         raise ValueError("Unknown GPS test " + GPS_TEST)
+    if GPS_TEST == "turn" and not GPS_TEST_ROUTES["turn"]:
+        raise ValueError("Turn test needs at least one nonzero angle")
 
     # Restore the board's profile or calibrate while the motors are asleep.
     _boot_heap("before IMU")
@@ -237,6 +244,8 @@ def main():
               recover_on_bumper=GPS_TEST == "wall")
     behaviors = {}
     straight = None
+    turn = None
+    turn_results = []
 
     bumper_pins = tuple(Pin(pin, Pin.IN, Pin.PULL_UP) for pin in WALL_SWITCH_PIN_IDS)
     bumper_events = WallEventQueue()
@@ -288,6 +297,10 @@ def main():
         print("GPS test", GPS_TEST, "ready. Press and release blue USER B1.")
         if GPS_TEST == "straight":
             print("Launch at", MAP_ORIGIN_MM, "mm facing +X. Target", TRAVEL_TARGET_MM, "mm.")
+        elif GPS_TEST == "turn":
+            print("Relative turns in degrees (positive CW):",
+                  tuple(TURN_TEST_SIGN * row[3]["desired_angle_deg"]
+                        for row in GPS_TEST_ROUTES["turn"]))
         if wall_led is not None:
             print("When the green LED lights, press and release the PC12 bumper.")
         wait_for_b1(Switch())
@@ -309,6 +322,9 @@ def main():
                     next(task)
                     if not gps.running:
                         break
+            if (GPS_TEST == "turn" and gps.action == "turn" and
+                    gps.index == len(turn_results) and turn.completed):
+                turn_results.append((turn.desired_angle_deg, turn.turn_progress_rad))
             if wall_led is not None:
                 if gps.action == "wall":
                     wall_led.on()
@@ -329,6 +345,19 @@ def main():
         print("%s %s at (%.1f, %.1f) mm" % (event, action, x_mm, y_mm))
     if straight is not None:
         _report_straight(straight, gps)
+    if GPS_TEST == "turn":
+        from math import degrees
+
+        for requested, progress in turn_results:
+            requested *= TURN_TEST_SIGN
+            actual = TURN_TEST_SIGN * degrees(progress)
+            print("Turn PASS target %+.1f deg, settled %+.2f deg, error %+.2f deg" %
+                  (requested, actual, actual - requested))
+        if turn.error:
+            requested = TURN_TEST_SIGN * turn.desired_angle_deg
+            actual = TURN_TEST_SIGN * degrees(turn.turn_progress_rad)
+            print("Turn FAIL target %+.1f deg, last %+.2f deg, error %+.2f deg" %
+                  (requested, actual, actual - requested))
     if gps.error:
         print("GPS test FAIL", gps.error)
     elif gps.completed:

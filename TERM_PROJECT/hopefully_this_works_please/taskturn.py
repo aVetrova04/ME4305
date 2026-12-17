@@ -16,17 +16,21 @@ class TaskTurn:
     S_STOP = 3
     S_ERROR = 4
 
-    ANGLE_TOLERANCE_RAD = math.radians(1.5)
-    SETTLE_YAW_RATE_RAD_S = 0.12
-    SETTLE_SAMPLES = 5
+    # Reserve margin for residual motion after the brake is released.
+    ANGLE_TOLERANCE_RAD = math.radians(0.65)
+    SETTLE_YAW_RATE_RAD_S = math.radians(2.0)
+    SETTLE_WHEEL_SPEED_RAD_S = 0.45
+    SETTLE_TIME_MS = 180
+    BRAKE_LOOKAHEAD_S = 0.10
     KP_TURN = 6.0
     KD_TURN = 0.50
     MIN_TURN_COMMAND_RAD_S = 0.45
-    DEFAULT_MAX_WHEEL_SPEED_RAD_S = 3.0
+    DEFAULT_MAX_WHEEL_SPEED_RAD_S = 1.5
     DEFAULT_TIMEOUT_MS_PER_DEG = 45
     MIN_TIMEOUT_MS = 5000
     MAX_ABS_TURN_DEG = 720.0
     MAX_OVERSHOOT_RAD = math.radians(90.0)
+    WRONG_DIRECTION_RAD = math.radians(5.0)
 
     def __init__(self, imu, left_data, right_data, shared=None):
         self.imu = imu
@@ -46,7 +50,7 @@ class TaskTurn:
         self.max_wheel_speed_rad_s = self.DEFAULT_MAX_WHEEL_SPEED_RAD_S
         self.start_ms = 0
         self.timeout_ms = self.MIN_TIMEOUT_MS
-        self.settle_count = 0
+        self.settle_started_ms = None
 
     @staticmethod
     def _wrap_pi(angle):
@@ -94,12 +98,14 @@ class TaskTurn:
         self.timeout_ms = int(timeout_ms)
         if self.timeout_ms <= 0:
             raise ValueError("Turn timeout must be positive")
-        self.settle_count = 0
+        self.settle_started_ms = None
         self.error = None
         self.stop_reason = None
         self.completed = False
-        self.left_data.velocity_setpoint = 0.0
-        self.right_data.velocity_setpoint = 0.0
+        for wheel in (self.left_data, self.right_data):
+            wheel.velocity_setpoint = 0.0
+            wheel.brake_at_zero = True
+            wheel.drive_in_request_direction = True
         self.running = True
         self.state = self.S_TURN
 
@@ -108,20 +114,22 @@ class TaskTurn:
         command = self.KP_TURN * heading_error - self.KD_TURN * yaw_rate
         command = max(-self.max_wheel_speed_rad_s,
                       min(self.max_wheel_speed_rad_s, command))
-        if (abs(heading_error) > math.radians(10.0) and
-                command * heading_error > 0 and
-                abs(command) < self.MIN_TURN_COMMAND_RAD_S):
-            command = (self.MIN_TURN_COMMAND_RAD_S
-                       if heading_error > 0 else
-                       -self.MIN_TURN_COMMAND_RAD_S)
+        if command * heading_error <= 0:
+            command = 0.0
+        else:
+            minimum = min(self.MIN_TURN_COMMAND_RAD_S, self.max_wheel_speed_rad_s)
+            magnitude = max(abs(command), minimum)
+            command = -magnitude if command < 0 else magnitude
 
         self.left_data.velocity_setpoint = command
         self.right_data.velocity_setpoint = -command
 
     def _release(self):
         self.go = False
-        self.left_data.velocity_setpoint = 0.0
-        self.right_data.velocity_setpoint = 0.0
+        for wheel in (self.left_data, self.right_data):
+            wheel.velocity_setpoint = 0.0
+            wheel.brake_at_zero = False
+            wheel.drive_in_request_direction = False
         self.running = False
         if self.shared is not None:
             self.shared.complete_task("turn")
@@ -165,19 +173,36 @@ class TaskTurn:
             )
             self.heading_previous_rad = heading
             heading_error = self.desired_angle_rad - self.turn_progress_rad
+            if ((self.desired_angle_rad > 0 and self.turn_progress_rad < -self.WRONG_DIRECTION_RAD)
+                    or (self.desired_angle_rad < 0 and self.turn_progress_rad > self.WRONG_DIRECTION_RAD)):
+                raise RuntimeError(
+                    "Turn moved opposite to its target. Wheel request L/R %.2f / %.2f, "
+                    "encoder L/R %.2f / %.2f rad/s, IMU yaw %+.1f deg/s (CCW positive)"
+                    % (self.left_data.velocity_setpoint, self.right_data.velocity_setpoint,
+                       self.left_data.measured_speed_rad_s, self.right_data.measured_speed_rad_s,
+                       math.degrees(yaw_rate)))
             if abs(self.turn_progress_rad) > (
                     abs(self.desired_angle_rad) + self.MAX_OVERSHOOT_RAD):
                 raise RuntimeError("Turn exceeded the allowed rotation envelope")
 
-            if (abs(heading_error) <= self.ANGLE_TOLERANCE_RAD and
-                    abs(yaw_rate) <= self.SETTLE_YAW_RATE_RAD_S):
+            in_tolerance = abs(heading_error) <= self.ANGLE_TOLERANCE_RAD
+            approaching = heading_error * yaw_rate > 0
+            brake_early = approaching and abs(heading_error) <= abs(yaw_rate) * self.BRAKE_LOOKAHEAD_S
+            if in_tolerance or brake_early:
                 self.left_data.velocity_setpoint = 0.0
                 self.right_data.velocity_setpoint = 0.0
-                self.settle_count += 1
-                if self.settle_count >= self.SETTLE_SAMPLES:
-                    self._complete()
+                wheel_speed = max(abs(self.left_data.measured_speed_rad_s),
+                                  abs(self.right_data.measured_speed_rad_s))
+                if (in_tolerance and abs(yaw_rate) <= self.SETTLE_YAW_RATE_RAD_S
+                        and wheel_speed <= self.SETTLE_WHEEL_SPEED_RAD_S):
+                    if self.settle_started_ms is None:
+                        self.settle_started_ms = now
+                    elif ticks_diff(now, self.settle_started_ms) >= self.SETTLE_TIME_MS:
+                        self._complete()
+                else:
+                    self.settle_started_ms = None
             else:
-                self.settle_count = 0
+                self.settle_started_ms = None
                 self._write_turn_command(heading_error, yaw_rate)
                 self.state = self.S_TURN
         except Exception as exc:
