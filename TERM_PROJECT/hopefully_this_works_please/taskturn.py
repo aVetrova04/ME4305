@@ -41,7 +41,6 @@ class TaskTurn:
         self.left_data = left_data
         self.right_data = right_data
         self.shared = shared
-        self.go = False
         self.running = False
         self.state = self.S_WAIT
         self.error = None
@@ -87,7 +86,6 @@ class TaskTurn:
         if self.shared is not None and not self.shared.begin_task("turn"):
             raise RuntimeError("Another behavior owns the wheel requests")
 
-        self.go = False
         self.desired_angle_deg = desired_angle_deg
         self.desired_angle_rad = math.radians(desired_angle_deg)
         self.turn_progress_rad = 0.0
@@ -150,7 +148,6 @@ class TaskTurn:
         return speed if heading_error > 0 else -speed
 
     def _release(self):
-        self.go = False
         for wheel in (self.left_data, self.right_data):
             wheel.velocity_setpoint = 0.0
             wheel.brake_at_zero = False
@@ -162,8 +159,6 @@ class TaskTurn:
     def _fail(self, reason):
         self.error = str(reason)
         self.stop_reason = "error"
-        if self.shared is not None:
-            self.shared.last_task_error = ("turn", self.error)
         self._release()
         self.state = self.S_ERROR
 
@@ -229,15 +224,12 @@ class TaskTurn:
             else:
                 self._write_turn_command(heading_error, yaw_rate)
 
-            if in_tolerance:
-                if (in_tolerance and abs(yaw_rate) <= self.SETTLE_YAW_RATE_RAD_S
-                        and wheel_speed <= self.SETTLE_WHEEL_SPEED_RAD_S):
-                    if self.settle_started_ms is None:
-                        self.settle_started_ms = now
-                    elif ticks_diff(now, self.settle_started_ms) >= self.SETTLE_TIME_MS:
-                        self._complete()
-                else:
-                    self.settle_started_ms = None
+            if (in_tolerance and abs(yaw_rate) <= self.SETTLE_YAW_RATE_RAD_S
+                    and wheel_speed <= self.SETTLE_WHEEL_SPEED_RAD_S):
+                if self.settle_started_ms is None:
+                    self.settle_started_ms = now
+                elif ticks_diff(now, self.settle_started_ms) >= self.SETTLE_TIME_MS:
+                    self._complete()
             else:
                 self.settle_started_ms = None
         except Exception as exc:
@@ -248,7 +240,6 @@ class TaskTurn:
         while True:
             if (not self.running and self.shared is not None and
                     self.shared.is_task_requested("turn")):
-                self.go = True
                 try:
                     args = self.shared.get_requested_args("turn") or {}
                     self.start(**args)

@@ -11,6 +11,7 @@ class BNO055:
     CHIP_ID = const(0x00)
     PAGE_ID = const(0x07)
 
+    MOTION_READ_TIMEOUT_MS = const(3)
     GYR_DATA_Z = (const(0x18), b"<h")
     EUL_HEADING_MSB = (const(0x1B), b"<B")
     EUL_HEADING_LSB = (const(0x1A), b"<B")
@@ -54,6 +55,7 @@ class BNO055:
         self._i2c = i2c
         self.DEV_ADDR = address
         self._buf = bytearray(22)
+        self._motion_buf = bytearray(4)
 
         # Mounting and sign conventions.
         self.axis_map_config = axis_map_config
@@ -151,7 +153,9 @@ class BNO055:
 
     def heading_and_yaw_rate_rad(self):
         """Read adjacent gyro Z and Euler heading registers in one transaction."""
-        gyro, heading = self._read_reg((self.GYR_DATA_Z[0], b"<hh"))
+        self._i2c.mem_read(self._motion_buf, self.DEV_ADDR, self.GYR_DATA_Z[0],
+                           timeout=self.MOTION_READ_TIMEOUT_MS)
+        gyro, heading = unpack_from(b"<hh", self._motion_buf)
         scale = self.DEG_TO_RAD / self.COUNTS_PER_DEGREE
         return self.heading_sign * heading * scale, self.yaw_rate_sign * gyro * scale
 

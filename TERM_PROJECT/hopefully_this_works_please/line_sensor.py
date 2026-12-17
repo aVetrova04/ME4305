@@ -38,6 +38,7 @@ class LineSensor:
             if b - w < min_span:
                 raise ValueError("Insufficient calibration contrast")
 
+        self.inverse_spans = [1.0 / (b - w) for w, b in zip(self.white, self.black)]
         self.raw = [0] * len(CHANNELS)
         self.weights = [0.0] * len(CHANNELS)
         self.centroid_mm = None
@@ -63,20 +64,20 @@ class LineSensor:
         peak = 0.0
         strongest = 0
 
+        robust = self.robust_centroid
         for i in range(len(CHANNELS)):
-            reading = self.raw[i]
-            span = self.black[i] - self.white[i]
-            contrast = reading - self.white[i]
-            if self.robust_centroid and contrast < MIN_TAPE_CONTRAST_COUNTS:
+            contrast = self.raw[i] - self.white[i]
+            if robust and contrast < MIN_TAPE_CONTRAST_COUNTS:
                 contrast = 0
-            weight = contrast / span
+            weight = contrast * self.inverse_spans[i]
             weight = max(0.0, min(1.0, weight))
 
             self.weights[i] = weight
             if weight > peak:
                 peak, strongest = weight, i
-            total_weight += weight
-            weighted_sum += weight * SENSOR_POSITIONS_MM[i]
+            if not robust:
+                total_weight += weight
+                weighted_sum += weight * SENSOR_POSITIONS_MM[i]
 
         self.peak_weight = peak
         if self.robust_centroid:

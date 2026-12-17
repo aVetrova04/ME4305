@@ -1,6 +1,4 @@
-"""The task performs local dead reckoning with the same wheel scale and heading
-integration as GPS.py.  ``backwards=True`` drives backwards.
-"""
+"""Hold heading while driving to an endpoint published by GPS."""
 
 import math
 from time import ticks_ms, ticks_diff
@@ -29,8 +27,6 @@ class TaskStraight:
     OVERSPEED_MARGIN_RAD_S = 2.0
     OVERSPEED_SAMPLES = 3
 
-    # Legacy relative moves use a final GPS sanity check.
-    GPS_VERIFY_RADIUS_MM = 100.0
     GPS_SETTLE_TIMEOUT_MS = 700
     GPS_SETTLE_SPEED_RAD_S = 0.35
     GPS_SETTLE_SAMPLES = 4
@@ -38,70 +34,25 @@ class TaskStraight:
     MIN_TIMEOUT_MS = 8000
     TIMEOUT_MS_PER_MM = 25
 
-    def __init__(self, imu, left_encoder, right_encoder, left_data,
-                 right_data, gps, shared=None):
-        self.imu = imu
-        self.left_encoder = left_encoder
-        self.right_encoder = right_encoder
+    def __init__(self, gps, left_data, right_data, shared):
         self.left_data = left_data
         self.right_data = right_data
         self.gps = gps
         self.shared = shared
-        self.go = False
         self.running = False
         self.state = self.S_WAIT
         self.error = None
-        self.failure_wheel_data = None
-        self.last_drive_wheel_data = None
         self.stop_reason = None
         self.completed = False
-
-        self.wheel_radius_m = gps.wheel_radius_m
-        self.ticks_per_wheel_revolution = gps.ticks_per_wheel_revolution
-        self.forward_sign = gps.forward_sign
-        self.metres_per_tick = gps.metres_per_tick
-
-        self.desired_distance_mm = 0.0
-        self.allowable_error_mm = 0.0
-        self.max_forward_speed_rad_s = self.DEFAULT_MAX_FORWARD_SPEED_RAD_S
-        self.backwards = False
-        # +1 means travel along the robot's starting heading; -1 means reverse.
-        self.travel_sign = 1
-        self.timeout_ms = self.MIN_TIMEOUT_MS
-        self.start_ms = 0
-        self.start_left_ticks = 0
-        self.start_right_ticks = 0
-        self.previous_left_ticks = 0
-        self.previous_right_ticks = 0
-        self.start_imu_heading_rad = 0.0
-        self.previous_relative_heading_rad = 0.0
-        self.target_gps_x_m = 0.0
-        self.target_gps_y_m = 0.0
-        self.local_x_m = 0.0
-        self.local_y_m = 0.0
-        self.progress_m = 0.0
-        self.gps_endpoint_error_mm = None
-        self.settle_start_ms = 0
-        self.settle_count = 0
 
     @staticmethod
     def _wrap_pi(angle):
         return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
-    @staticmethod
-    def _finite(value):
-        return not (math.isnan(value) or math.isinf(value))
-
-    @staticmethod
-    def _encoder_position(encoder):
-        getter = getattr(encoder, "get_total_position", None)
-        if getter is not None:
-            return getter()
-        return encoder.get_position()
-
     def start(self, distance_mm=None, allowable_error_mm=10,
               max_forward_speed_rad_s=DEFAULT_MAX_FORWARD_SPEED_RAD_S,
-              timeout_ms=None, backwards=False, target_map_mm=None):
+              timeout_ms=None, backwards=False, target_map_mm=None,
+              until_wall=False):
         """Start a relative-distance move or drive to an absolute map point.
 
         ``backwards=True`` reverses the wheel setpoints while preserving the
@@ -109,88 +60,61 @@ class TaskStraight:
         """
         allowable_error_mm = float(allowable_error_mm)
         max_forward_speed_rad_s = abs(float(max_forward_speed_rad_s))
-        if not self._finite(allowable_error_mm) or allowable_error_mm < 0:
-            raise ValueError("Allowable error must be finite and nonnegative")
+        if not math.isfinite(allowable_error_mm) or allowable_error_mm <= 0:
+            raise ValueError("Allowable error must be finite and positive")
         if not self.gps.shared.gps_valid:
             raise RuntimeError("GPS position is not valid at straight-task start")
 
         start_x, start_y = self.gps.get_coordinates()
         gps_heading = self.gps.shared.heading_rad
         travel_sign = -1 if backwards else 1
-        map_y_sign = getattr(self.gps, "map_y_sign", 1)
+        track_x = math.cos(gps_heading)
+        track_y = math.sin(gps_heading)
         if target_map_mm is not None:
-            if distance_mm is not None or allowable_error_mm <= 0:
-                raise ValueError("A GPS target requires a positive radius and no relative distance")
+            if distance_mm is not None:
+                raise ValueError("Specify one GPS target or relative distance")
             target_x = float(target_map_mm[0]) / 1000
             target_y = float(target_map_mm[1]) / 1000
             dx = (target_x - start_x) * 1000
-            dy = map_y_sign * (target_y - start_y) * 1000
-            distance_mm = travel_sign * (dx * math.cos(gps_heading) +
-                                         dy * math.sin(gps_heading))
-            cross_mm = dy * math.cos(gps_heading) - dx * math.sin(gps_heading)
+            dy = (target_y - start_y) * 1000
+            distance_mm = travel_sign * (dx * track_x + dy * track_y)
+            cross_mm = dy * track_x - dx * track_y
             if abs(cross_mm) >= allowable_error_mm:
                 raise ValueError("GPS target is outside the straight travel corridor")
         else:
             distance_mm = float(distance_mm)
             signed_m = travel_sign * distance_mm / 1000
-            target_x = start_x + signed_m * math.cos(gps_heading)
-            target_y = start_y + signed_m * map_y_sign * math.sin(gps_heading)
+            target_x = start_x + signed_m * track_x
+            target_y = start_y + signed_m * track_y
 
-        if not self._finite(distance_mm) or distance_mm <= 0:
+        if not math.isfinite(distance_mm) or distance_mm <= 0:
             raise ValueError("Straight distance must be finite and positive")
         if target_map_mm is None and allowable_error_mm >= distance_mm:
             raise ValueError("Allowable error must be less than the relative distance")
-        if (not self._finite(max_forward_speed_rad_s) or
+        if (not math.isfinite(max_forward_speed_rad_s) or
                 max_forward_speed_rad_s <= 0):
             raise ValueError("Maximum forward speed must be positive")
         if self.running:
             raise RuntimeError("Straight task is already running")
         if timeout_ms is not None and int(timeout_ms) <= 0:
             raise ValueError("Straight-task timeout must be positive")
-        heading = float(self.imu.heading_rad())
-        if not self._finite(heading):
-            raise ValueError("Invalid IMU heading at straight-task start")
-        if self.shared is not None and not self.shared.begin_task("straight"):
+        if not self.shared.begin_task("straight"):
             raise RuntimeError("Another behavior owns the wheel requests")
 
-        self.go = False
-        self.desired_distance_mm = distance_mm
         self.allowable_error_mm = allowable_error_mm
         self.max_forward_speed_rad_s = max_forward_speed_rad_s
-        self.backwards = bool(backwards)
         self.travel_sign = travel_sign
-        self.use_map_target = target_map_mm is not None
-        if timeout_ms is None:
-            timeout_ms = max(
-                self.MIN_TIMEOUT_MS,
-                int(distance_mm * self.TIMEOUT_MS_PER_MM)
-            )
-        self.timeout_ms = int(timeout_ms)
-        if self.timeout_ms <= 0:
-            raise ValueError("Straight-task timeout must be positive")
-
+        self.until_wall = until_wall
+        self.timeout_ms = (int(timeout_ms) if timeout_ms is not None else
+                           max(self.MIN_TIMEOUT_MS, int(distance_mm * self.TIMEOUT_MS_PER_MM)))
         self.start_ms = ticks_ms()
-        self.start_left_ticks = self._encoder_position(self.left_encoder)
-        self.start_right_ticks = self._encoder_position(self.right_encoder)
-        self.previous_left_ticks = self.start_left_ticks
-        self.previous_right_ticks = self.start_right_ticks
-        self.start_imu_heading_rad = heading
-        self.previous_relative_heading_rad = 0.0
-
+        self.start_heading = gps_heading
         self.target_gps_x_m = target_x
         self.target_gps_y_m = target_y
-        self.track_x = math.cos(gps_heading)
-        self.track_y = map_y_sign * math.sin(gps_heading)
-
-        self.local_x_m = 0.0
-        self.local_y_m = 0.0
-        self.progress_m = 0.0
-        self.gps_endpoint_error_mm = None
+        self.track_x, self.track_y = track_x, track_y
         self.settle_start_ms = 0
         self.settle_count = 0
         self.error = None
-        self.failure_wheel_data = None
-        self.last_drive_wheel_data = None
         self.stop_reason = None
         self.completed = False
         self.running = True
@@ -202,67 +126,36 @@ class TaskStraight:
         self.right_data.drive_in_request_direction = True
         self._zero_wheel_requests()
 
-    def _update_local_odometry(self):
-        """Integrate incremental wheel travel exactly as the GPS estimator does."""
-        heading = float(self.imu.heading_rad())
-        if not self._finite(heading):
-            raise ValueError("Invalid IMU heading during straight travel")
-
-        left_ticks = self._encoder_position(self.left_encoder)
-        right_ticks = self._encoder_position(self.right_encoder)
-        delta_left = left_ticks - self.previous_left_ticks
-        delta_right = right_ticks - self.previous_right_ticks
-        self.previous_left_ticks = left_ticks
-        self.previous_right_ticks = right_ticks
-
-        centre_ticks = 0.5 * (delta_left + delta_right)
-        distance_m = self.forward_sign * centre_ticks * self.metres_per_tick
-        relative_heading = self._wrap_pi(
-            heading - self.start_imu_heading_rad
+    def _drive_control(self, remaining_m, cross_track_m):
+        speed = self.max_forward_speed_rad_s if self.until_wall else (
+            self.MIN_FORWARD_SPEED_RAD_S + self.DISTANCE_KP * remaining_m
         )
-        heading_change = self._wrap_pi(
-            relative_heading - self.previous_relative_heading_rad
-        )
-        midpoint_heading = self._wrap_pi(
-            self.previous_relative_heading_rad + 0.5 * heading_change
-        )
-        self.local_x_m += distance_m * math.cos(midpoint_heading)
-        self.local_y_m += distance_m * math.sin(midpoint_heading)
-        self.previous_relative_heading_rad = relative_heading
-        # Progress toward the endpoint is positive in either direction.
-        self.progress_m = self.travel_sign * self.local_x_m
-        return relative_heading
-
-    def _drive_control(self, relative_heading, remaining_m):
-        speed = self.DISTANCE_KP * remaining_m
-        if self.use_map_target:
-            speed += self.MIN_FORWARD_SPEED_RAD_S
         speed = min(self.max_forward_speed_rad_s, max(self.MIN_FORWARD_SPEED_RAD_S, speed))
 
         # Hold the starting heading and correct accumulated cross-track drift.
-        heading_error = self._wrap_pi(-relative_heading)
-        yaw_rate = float(self.imu.yaw_rate_rad_s())
-        if not self._finite(yaw_rate):
+        heading_error = self._wrap_pi(self.start_heading - self.shared.heading_rad)
+        yaw_rate = self.gps.yaw_rate_rad_s()
+        if not math.isfinite(yaw_rate):
             raise ValueError("Invalid IMU yaw-rate measurement")
         if abs(heading_error) > self.MAX_HEADING_ERROR_RAD:
             raise RuntimeError("Straight task exceeded maximum heading error")
 
         steer = (self.HEADING_KP * heading_error -
                  self.YAW_DAMPING * yaw_rate -
-                 self.travel_sign * self.CROSS_TRACK_KP * self.local_y_m)
+                 self.travel_sign * self.CROSS_TRACK_KP * cross_track_m)
         # Preserve both wheel requests through a steering correction.
         steer_limit = min(self.MAX_STEER_RAD_S, speed * self.MAX_STEER_FRACTION)
         steer = max(-steer_limit, min(steer_limit, steer))
         scale = min(1.0, self.max_forward_speed_rad_s / (speed + abs(steer)))
-        common = self.forward_sign * self.travel_sign * speed * scale
-        differential = -self.forward_sign * steer * scale
+        common = self.gps.forward_sign * self.travel_sign * speed * scale
+        differential = -self.gps.forward_sign * steer * scale
         self.left_data.velocity_setpoint = common + differential
         self.right_data.velocity_setpoint = common - differential
 
     def _check_wheel_direction(self, name, wheel, samples):
         request = wheel.velocity_setpoint
         speed = wheel.measured_speed_rad_s
-        voltage = getattr(wheel, "limited_voltage_V", 0.0)
+        voltage = wheel.limited_voltage_V
         # Count opposing motion only while PWM is driving in the requested direction.
         if (request * voltage > 0.0 and request * speed < 0.0 and
                 abs(speed) >= self.OPPOSITE_FEEDBACK_RAD_S):
@@ -277,7 +170,7 @@ class TaskStraight:
         left_speed = self.left_data.measured_speed_rad_s
         right_speed = self.right_data.measured_speed_rad_s
         ceiling = self.max_forward_speed_rad_s + self.OVERSPEED_MARGIN_RAD_S
-        direction = self.forward_sign * self.travel_sign
+        direction = self.gps.forward_sign * self.travel_sign
         if max(direction * left_speed, direction * right_speed) <= ceiling:
             self.overspeed_samples = 0
             return
@@ -291,18 +184,7 @@ class TaskStraight:
             wheel.velocity_setpoint = 0.0
             wheel.brake_at_zero = brake
 
-    def _wheel_data(self):
-        left, right = self.left_data, self.right_data
-        return (
-            left.velocity_setpoint, right.velocity_setpoint,
-            left.measured_speed_rad_s, right.measured_speed_rad_s,
-            left.estimated_speed_rad_s, right.estimated_speed_rad_s,
-            getattr(left, "limited_voltage_V", 0.0),
-            getattr(right, "limited_voltage_V", 0.0),
-        )
-
     def _begin_settle(self):
-        self.last_drive_wheel_data = self._wheel_data()
         self._zero_wheel_requests(brake=True)
         self.settle_start_ms = ticks_ms()
         self.settle_count = 0
@@ -312,22 +194,21 @@ class TaskStraight:
         if not self.gps.shared.gps_valid:
             raise RuntimeError("GPS became invalid before endpoint verification")
         gps_x, gps_y = self.gps.get_coordinates()
-        if not self._finite(gps_x) or not self._finite(gps_y):
+        if not math.isfinite(gps_x) or not math.isfinite(gps_y):
             raise RuntimeError("GPS returned a non-finite endpoint")
         return self.target_gps_x_m - gps_x, self.target_gps_y_m - gps_y
 
     def _gps_stop_lead_m(self, tolerance_m):
         mean_speed = 0.5 * (self.left_data.measured_speed_rad_s +
                             self.right_data.measured_speed_rad_s)
-        travel_speed = self.forward_sign * self.travel_sign * mean_speed * self.wheel_radius_m
-        # Leave a margin for the last encoder sample and for a low-speed stall.
+        travel_speed = self.gps.forward_sign * self.travel_sign * mean_speed * self.gps.wheel_radius_m
         return min(0.75 * tolerance_m,
-                   max(0.5 * tolerance_m, travel_speed * self.STOP_LOOKAHEAD_S))
+                   max(0.001, travel_speed * self.STOP_LOOKAHEAD_S))
 
     def _verify_gps_endpoint(self):
         dx, dy = self._gps_delta_m()
         self.gps_endpoint_error_mm = 1000.0 * math.sqrt(dx * dx + dy * dy)
-        radius_mm = self.allowable_error_mm if self.use_map_target else self.GPS_VERIFY_RADIUS_MM
+        radius_mm = self.allowable_error_mm
         if self.gps_endpoint_error_mm > radius_mm:
             raise RuntimeError(
                 "GPS endpoint error %.1f mm exceeds %.1f mm radius" %
@@ -336,7 +217,6 @@ class TaskStraight:
         self._complete()
 
     def _release(self):
-        self.go = False
         self._zero_wheel_requests()
         self.left_data.drive_in_request_direction = False
         self.right_data.drive_in_request_direction = False
@@ -345,18 +225,10 @@ class TaskStraight:
             self.shared.complete_task("straight")
 
     def _fail(self, reason):
-        try:
-            if self.running:
-                if self.state == self.S_DRIVE:
-                    self.last_drive_wheel_data = self._wheel_data()
-                self.failure_wheel_data = self.last_drive_wheel_data
-        finally:
-            self._release()
-            self.state = self.S_ERROR
         self.error = str(reason)
         self.stop_reason = "error"
-        if self.shared is not None:
-            self.shared.last_task_error = ("straight", self.error)
+        self._release()
+        self.state = self.S_ERROR
 
     def _complete(self):
         self.completed = True
@@ -378,7 +250,6 @@ class TaskStraight:
             if ticks_diff(now, self.start_ms) > self.timeout_ms:
                 raise RuntimeError("Straight maneuver timed out")
 
-            relative_heading = self._update_local_odometry()
             if self.state == self.S_DRIVE:
                 self._check_wheel_overspeed()
                 self.left_opposite_samples = self._check_wheel_direction(
@@ -386,20 +257,18 @@ class TaskStraight:
                 self.right_opposite_samples = self._check_wheel_direction(
                     "Right", self.right_data, self.right_opposite_samples)
                 tolerance_m = self.allowable_error_mm / 1000.0
-                if self.use_map_target:
-                    dx, dy = self._gps_delta_m()
-                    remaining_m = self.travel_sign * (dx * self.track_x + dy * self.track_y)
-                    in_radius = dx * dx + dy * dy <= tolerance_m ** 2
-                    if remaining_m <= 0 and not in_radius:
-                        raise RuntimeError("Passed the GPS target outside its stopping radius")
-                    reached = in_radius and remaining_m <= self._gps_stop_lead_m(tolerance_m)
-                else:
-                    remaining_m = self.desired_distance_mm / 1000.0 - self.progress_m
-                    reached = remaining_m <= tolerance_m
-                if reached:
+                dx, dy = self._gps_delta_m()
+                remaining_m = self.travel_sign * (dx * self.track_x + dy * self.track_y)
+                cross_track_m = dx * self.track_y - dy * self.track_x
+                if self.until_wall and remaining_m <= 0:
+                    raise RuntimeError("No bumper contact within wall approach distance")
+                in_radius = dx * dx + dy * dy <= tolerance_m * tolerance_m
+                if remaining_m <= 0 and not in_radius:
+                    raise RuntimeError("Passed the GPS target outside its stopping radius")
+                if not self.until_wall and in_radius and remaining_m <= self._gps_stop_lead_m(tolerance_m):
                     self._begin_settle()
                 else:
-                    self._drive_control(relative_heading, remaining_m)
+                    self._drive_control(remaining_m, cross_track_m)
 
             elif self.state == self.S_SETTLE:
                 peak_speed = max(abs(self.left_data.measured_speed_rad_s),
@@ -426,7 +295,6 @@ class TaskStraight:
         while True:
             if (not self.running and self.shared is not None and
                     self.shared.is_task_requested("straight")):
-                self.go = True
                 try:
                     args = self.shared.get_requested_args("straight") or {}
                     self.start(**args)
