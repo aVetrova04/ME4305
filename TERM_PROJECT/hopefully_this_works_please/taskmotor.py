@@ -1,58 +1,168 @@
-"""10 ms closed-loop motor task for the track firmware."""
-from time import ticks_us, ticks_diff
+from time import ticks_us, ticks_diff, ticks_add
+from array import array
 import math
 from ClosedLoop import ClosedLoop
 
 TICKS_PER_WHEEL_REVOLUTION = 1440
 MOTOR_PERIOD_MS = 10
-RAD_PER_TICK = 2 * math.pi / TICKS_PER_WHEEL_REVOLUTION
-SPEED_FILTER_S = 0.030
-# A fraction of the voltage predicted by the Lab 09 motor model (1/Km).
-FEEDFORWARD_V_PER_RAD_S = 0.30
-
 
 class MotorData:
-    """Wheel commands and state shared with the behavior tasks."""
+    """Shared request, status, and command data for one motor."""
 
-    def __init__(self):
+    def __init__(self, allocate_capture=True):
+        self.request = False
+        self.busy = False
+        self.ready = False
+
+        self.cycle = 0
+
+        # Shared closed-loop settings. Ki multiplies the per-sample error sum.
         self.kp = 0.0
         self.ki = 0.0
         self.v_min = -3.0
         self.v_max = 3.0
+
+        # Storage for one 100-sample trial.
+        self.time_us = None
+        self.position = None
+        self.velocity = None
+        if allocate_capture:
+            self._allocate_capture()
+
+        # Requested wheel velocity, in rad/s.
         self.velocity_setpoint = 0.0
-        self.course_setpoint = None  # Paired speed limit; None outside the course.
+        # Current encoder-derived wheel velocity, in rad/s.
         self.measured_speed_rad_s = 0.0
-        self.estimated_speed_rad_s = 0.0  # Filtered encoder speed; read by TaskStraight.
+        self.estimated_speed_rad_s = 0.0
         self.limited_voltage_V = 0.0
+        self.capture_callback = None
         self.run_deadline_us = None
+
+        self.count = 0
+        self.effort = 0
+
+    def _allocate_capture(self):
+        time_us = array('L', (0 for _ in range(100)))
+        position = array('l', (0 for _ in range(100)))
+        velocity = array('f', (0 for _ in range(100)))
+        self.time_us = time_us
+        self.position = position
+        self.velocity = velocity
+
+    def clear(self):
+        self.count = 0
+
+    def add(self, time_us, position, velocity):
+        if self.time_us is None:
+            self._allocate_capture()
+        index = self.count
+
+        self.time_us[index] = time_us
+        self.position[index] = position
+        self.velocity[index] = velocity
+
+        self.count = index + 1
 
 
 class TaskMotor:
-    S_WAIT = 1
 
-    def __init__(self, motor, encoder, shared, controller=None):
+    S_INIT = 0
+    S_WAIT = 1
+    S_START_TRIAL = 2
+    S_SAMPLE = 3
+    S_WAIT_PRINT = 4
+    S_PAUSE = 5
+    S_FINISH = 6
+
+    def __init__(self, motor, encoder, shared, controller, observer):
         self.motor = motor
         self.encoder = encoder
         self.shared = shared
         self.controller = controller if controller is not None else ClosedLoop()
+        self.observer = observer
         self.controller.set_kp(self.shared.kp)
         self.controller.set_ki(self.shared.ki)
         self.controller.set_lim(self.shared.v_min, self.shared.v_max)
+
+        # Step-response commands, in percent.
+        self.efforts = []
+
+        # Sample every 10 ms for 100 samples = approximately 1 second.
+        self.sample_interval_us = 10_000
+        self.samples_per_trial = 100
+
+        self.state = self.S_INIT
+
+        self.current_effort = 0
+        self.sample_count = 0
+
+        self.trial_start_us = 0
+        self.next_sample_us = 0
+        self.next_trial_us = 0
         self.closed_loop_enabled = False
-        self.drive_direction = 0
-        self.test_gap_s = 0.0
+        self.timing_active = False
+        self.previous_start_us = None
+        self.timing_samples = 0
+        self.total_gap_us = 0
+        self.max_gap_us = 0
+        self.max_exec_us = 0
+        self.gaps_over_11ms = 0
+        self.gaps_at_least_15ms = 0
 
     def reset_run(self):
-        """Zero relative encoder position and reset the speed filter and PI."""
+        """Zero the measured and estimated displacement at the same point."""
 
         self.encoder.zero()
+        self.observer.reset()
         self.controller.reset()
-        self.drive_direction = 0
         self.shared.measured_speed_rad_s = 0.0
         self.shared.estimated_speed_rad_s = 0.0
 
+    def start_timing(self):
+        """Start fresh timing measurements for this trial."""
+
+        self.previous_start_us = None
+        self.timing_samples = 0
+        self.total_gap_us = 0
+        self.max_gap_us = 0
+        self.max_exec_us = 0
+        self.gaps_over_11ms = 0
+        self.gaps_at_least_15ms = 0
+        self.timing_active = True
+
+    def record_timing(self, start_us):
+        """Measure sample spacing and work done in the motor task."""
+
+        execution_us = ticks_diff(ticks_us(), start_us)
+        self.max_exec_us = max(self.max_exec_us, execution_us)
+        if self.previous_start_us is not None:
+            gap_us = ticks_diff(start_us, self.previous_start_us)
+            self.total_gap_us += gap_us
+            self.max_gap_us = max(self.max_gap_us, gap_us)
+            if gap_us > 11000:
+                self.gaps_over_11ms += 1
+            if gap_us >= 15000:
+                self.gaps_at_least_15ms += 1
+        self.previous_start_us = start_us
+        self.timing_samples += 1
+
+    def timing_summary(self):
+        """Report timing outside of the repeated control calculation."""
+
+        mean_gap_us = 0
+        if self.timing_samples > 1:
+            mean_gap_us = self.total_gap_us / (self.timing_samples - 1)
+        return {
+            "samples": self.timing_samples,
+            "mean_gap_us": mean_gap_us,
+            "max_gap_us": self.max_gap_us,
+            "max_exec_us": self.max_exec_us,
+            "gaps_over_11ms": self.gaps_over_11ms,
+            "gaps_at_least_15ms": self.gaps_at_least_15ms,
+        }
+
     def velocity_control(self):
-        """Use filtered encoder speed to regulate the wheel at 10 ms."""
+        """Use the current observer estimate as PI feedback at 10 ms."""
 
         now_us = ticks_us()
         deadline = self.shared.run_deadline_us
@@ -61,46 +171,28 @@ class TaskMotor:
             self.stop()
             return
 
-        # Use the actual sample interval so the filter keeps the same time
-        # constant if a wheel update runs late.
+        # Update the encoder once. Read the estimate belonging to this tick.
         self.encoder.update()
-        dt = self.encoder.dt
-        measured = self.encoder.get_velocity() * RAD_PER_TICK
-        filtered = self.shared.estimated_speed_rad_s
-        if dt > 0:
-            filtered += dt / (SPEED_FILTER_S + dt) * (measured - filtered)
-            if deadline is not None and dt > self.test_gap_s:
-                self.test_gap_s = dt
-        self.shared.measured_speed_rad_s = measured
-        self.shared.estimated_speed_rad_s = filtered
+        self.shared.measured_speed_rad_s = (
+            self.encoder.get_velocity() * 2 * math.pi / TICKS_PER_WHEEL_REVOLUTION
+        )
+        displacement_rad = self.observer.get_displacement_rad()
+        self.shared.estimated_speed_rad_s = self.observer.get_velocity_rad_s()
 
-        requested = self.shared.course_setpoint
-        if requested is None:
-            requested = self.shared.velocity_setpoint
+        # Use the current estimate, then advance the observer after applying voltage.
+        requested = self.shared.velocity_setpoint
         if requested == 0:
             if self.closed_loop_enabled:
                 self.motor.set_effort(0)
                 self.motor.disable()
                 self.closed_loop_enabled = False
-                self.controller.reset()
-                self.drive_direction = 0
+            self.controller.reset()
             applied_voltage_V = 0.0
         else:
-            # Reduce voltage when overspeeding, without commanding reverse
-            # torque. A pivot or reverse move can still request either sign.
-            direction = -1 if requested < 0 else 1
-            if direction != self.drive_direction:
-                self.controller.reset()
-                self.drive_direction = direction
-            lower = self.shared.v_min if direction < 0 else 0.0
-            upper = self.shared.v_max if direction > 0 else 0.0
-            bias = max(lower, min(requested * FEEDFORWARD_V_PER_RAD_S, upper))
-            # Limit the PI term around the bias so anti-windup uses the
-            # same limits as the total voltage applied to the motor.
             self.controller.set_kp(self.shared.kp)
-            self.controller.set_lim(lower - bias, upper - bias)
+            self.controller.set_lim(self.shared.v_min, self.shared.v_max)
             self.controller.set_vel(requested)
-            voltage_V = max(lower, min(bias + self.controller.update(filtered), upper))
+            voltage_V = self.controller.update(self.shared.estimated_speed_rad_s)
             if not self.closed_loop_enabled:
                 self.motor.enable()
                 self.closed_loop_enabled = True
@@ -108,22 +200,158 @@ class TaskMotor:
             applied_voltage_V = self.motor.set_voltage(voltage_V)
         self.shared.limited_voltage_V = applied_voltage_V
 
+        # Log the current estimate before updating it for the next tick.
+        if self.shared.capture_callback is not None:
+            self.shared.capture_callback(now_us, self.shared)
+        self.observer.update(applied_voltage_V, displacement_rad)
+
+        if self.timing_active:
+            self.record_timing(now_us)
+
     def taskmotor_gen_fcn(self):
-        self.stop()
-        self.reset_run()
-        yield self.S_WAIT
+        """Generator implementing the nonblocking motor state machine."""
+
         while True:
-            self.velocity_control()
-            yield self.S_WAIT
+            if self.state == self.S_INIT:
+                self.motor.set_effort(0)
+                self.motor.disable()
+                self.closed_loop_enabled = False
+                self.reset_run()
+
+                self.shared.request = False
+                self.shared.busy = False
+                self.shared.ready = False
+                self.shared.clear()
+
+                self.state = self.S_WAIT
+
+            # Wait for a test request.
+            elif self.state == self.S_WAIT:
+                if self.shared.request:
+                    self.motor.set_effort(0)
+                    self.motor.disable()
+                    self.closed_loop_enabled = False
+                    self.shared.request = False
+                    self.shared.busy = True
+                    self.shared.ready = False
+                    self.shared.clear()
+
+                    self.efforts = [self.shared.cycle]
+
+                    self.state = self.S_START_TRIAL
+
+                else:
+                    self.velocity_control()
+
+            # Start the next step-response trial.
+            elif self.state == self.S_START_TRIAL:
+
+                if len(self.efforts) == 0:
+                    self.state = self.S_FINISH
+
+                else:
+                    self.current_effort = self.efforts.pop(0)
+                    self.sample_count = 0
+
+                    self.shared.clear()
+                    self.shared.effort = self.current_effort
+
+                    # Reset encoder so each trial starts at zero.
+                    self.encoder.zero()
+
+                    self.motor.enable()
+                    self.motor.set_effort(self.current_effort)
+
+                    self.trial_start_us = ticks_us()
+                    self.next_sample_us = self.trial_start_us
+
+                    self.state = self.S_SAMPLE
+
+            # Collect samples without blocking the scheduler.
+            elif self.state == self.S_SAMPLE:
+                now_us = ticks_us()
+
+                if ticks_diff(now_us, self.next_sample_us) >= 0:
+                    # Legacy PWM test measures the encoder without feedback.
+                    self.encoder.update()
+
+                    elapsed_us = ticks_diff(
+                        now_us,
+                        self.trial_start_us
+                    )
+
+                    self.shared.add(
+                        elapsed_us,
+                        self.encoder.get_position(),
+                        self.encoder.get_velocity()
+                    )
+
+                    self.sample_count += 1
+
+                    self.next_sample_us = ticks_add(
+                        self.next_sample_us,
+                        self.sample_interval_us
+                    )
+
+                    if self.sample_count >= self.samples_per_trial:
+                        self.motor.set_effort(0)
+                        self.motor.disable()
+
+                        self.shared.ready = True
+
+                        self.state = self.S_WAIT_PRINT
+
+            elif self.state == self.S_WAIT_PRINT:
+                if not self.shared.ready:
+
+                    # Pause one second between trials.
+                    self.next_trial_us = ticks_add(
+                        ticks_us(),
+                        1_000_000
+                    )
+
+                    self.state = self.S_PAUSE
+
+            elif self.state == self.S_PAUSE:
+                if ticks_diff(ticks_us(), self.next_trial_us) >= 0:
+                    self.state = self.S_START_TRIAL
+
+            # Leave ready clear so TaskUser cannot print another empty trial.
+            elif self.state == self.S_FINISH:
+                self.motor.set_effort(0)
+                self.motor.disable()
+                self.closed_loop_enabled = False
+
+                self.shared.busy = False
+                self.shared.ready = False
+                self.shared.request = False
+                self.shared.clear()
+
+                # Open-loop diagnostics use a separate encoder reference.
+                self.reset_run()
+                self.state = self.S_WAIT
+
+            else:
+                raise ValueError("Invalid TaskMotor state")
+
+            yield self.state
 
     def stop(self):
-        """Disable this motor and clear its setpoint."""
+        """Safely disable this motor during shutdown."""
+
         self.motor.set_effort(0)
         self.motor.disable()
         self.closed_loop_enabled = False
-        self.drive_direction = 0
+        self.timing_active = False
         self.shared.velocity_setpoint = 0.0
-        self.shared.course_setpoint = None
         self.shared.limited_voltage_V = 0.0
+        self.shared.capture_callback = None
         self.shared.run_deadline_us = None
         self.controller.reset()
+
+        self.shared.request = False
+        self.shared.busy = False
+        self.shared.ready = False
+        self.shared.clear()
+
+        self.state = self.S_WAIT

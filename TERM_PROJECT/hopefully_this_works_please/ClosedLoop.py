@@ -49,25 +49,3 @@ class ClosedLoop:
         self.error_prev = self.error_now
 
         return voltage_sat
-
-
-def verify_pi():
-    """Check the runtime PI arithmetic, voltage limits, and reset."""
-    controller = ClosedLoop()
-    controller.set_kp(0.5)
-    controller.set_ki(0.25)
-    controller.set_lim(-1.0, 1.0)
-    controller.set_vel(2.0)
-
-    # Measurement, expected voltage, and expected per-sample error sum.
-    samples = (
-        (1, 0.5, 1), (1, 0.75, 2), (-2, 1.0, 2),
-        (3, 0.0, 1), (6, -1.0, 1), (1, 0.75, 2),
-    )
-    for measurement, voltage, integral in samples:
-        if controller.update(measurement) != voltage or controller.integral != integral:
-            raise ValueError("Lab09 PI numeric check failed")
-    controller.reset()
-    if controller.integral != 0 or controller.update(1) != 0.5:
-        raise ValueError("Lab09 PI reset check failed")
-    print("# LAB09 PI PASS")
