@@ -9,31 +9,6 @@ from time import ticks_diff, ticks_ms
 # Other modes are "cp2", "cage" (start at CP2), and "launch_to_cage".
 TEST_SEGMENT = "full"
 
-# Compile the bumper task before loading navigation, while the heap is clear.
-gc.collect()
-from taskwall import TaskWall, WallEventQueue
-gc.collect()
-from SwitchDriver import SwitchDriver
-gc.collect()
-# Keep line modules in the import cache until the first tape phase completes.
-if TEST_SEGMENT != "cage":
-    import taskIMU
-    del taskIMU
-    gc.collect()
-from GPS import (CAGE_TEST_WAYPOINTS, CP2, CP2_TEST_WAYPOINTS,
-                 GPS, GPS_PERIOD_MS, LAUNCH_TO_CAGE_WAYPOINTS, MAP_ORIGIN_MM, TRACK_WAYPOINTS)
-gc.collect()
-if TEST_SEGMENT != "cage":
-    import line_sensor
-    del line_sensor
-    gc.collect()
-from cotask import Scheduler, Task
-from observer import Observer
-from share import SharedData
-from taskmotor import (MotorData, TaskMotor, MOTOR_PERIOD_MS, MOTOR_PERIOD_US,
-                       TICKS_PER_WHEEL_REVOLUTION)
-
-
 IMU_HEADING_SIGN = -1   # BNO055 Euler heading is CW-positive.
 IMU_YAW_RATE_SIGN = 1
 LINE_SENSOR_PINS = (
@@ -132,20 +107,45 @@ def main():
     launch_to_cage = TEST_SEGMENT == "launch_to_cage"
     if not (cage_only or cp2_only or launch_to_cage or TEST_SEGMENT == "full"):
         raise ValueError("Unknown test segment")
-    gc.collect()
-    from IMU_calibration import initialize_imu
     Pin(Pin.cpu.C6, Pin.OUT_PP, value=0)
     Pin(Pin.cpu.C7, Pin.OUT_PP, value=0)
-    i2c = I2C(2, I2C.MASTER, baudrate=100_000)
+    # Initialize before the navigation modules occupy heap. The live IMU
+    # retains its driver, while the calibration helper can be reclaimed.
     gc.collect()
+    import IMUDriver
+    del IMUDriver
+    gc.collect()
+    from IMU_calibration import initialize_imu
+    gc.collect()
+    i2c = I2C(2, I2C.MASTER, baudrate=100_000)
     imu = initialize_imu(i2c, heading_sign=IMU_HEADING_SIGN, yaw_rate_sign=IMU_YAW_RATE_SIGN)
     del initialize_imu
     sys.modules.pop("IMU_calibration", None)
     gc.collect()
+    from taskwall import TaskWall, WallEventQueue
+    gc.collect()
+    from SwitchDriver import SwitchDriver
+    gc.collect()
+    from GPS import (CAGE_TEST_WAYPOINTS, CP2, CP2_TEST_WAYPOINTS,
+                     GPS, GPS_PERIOD_MS, LAUNCH_TO_CAGE_WAYPOINTS, MAP_ORIGIN_MM, TRACK_WAYPOINTS)
+    gc.collect()
     if not cage_only:
+        import taskIMU
+        del taskIMU
+        gc.collect()
+        import line_sensor
+        del line_sensor
+        gc.collect()
         import line_calibration
         del line_calibration
         gc.collect()
+    from cotask import Scheduler, Task
+    gc.collect()
+    from taskmotor import (MotorData, TaskMotor, MOTOR_PERIOD_MS, MOTOR_PERIOD_US,
+                           TICKS_PER_WHEEL_REVOLUTION)
+    gc.collect()
+    from observer import Observer
+    from share import SharedData
     left, right, left_enc, right_enc = _motor_hardware()
     left_obs = Observer(left_enc, TICKS_PER_WHEEL_REVOLUTION)
     right_obs = Observer(right_enc, TICKS_PER_WHEEL_REVOLUTION)

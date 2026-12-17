@@ -30,7 +30,7 @@ CP8 = MAP_ORIGIN_MM
 # Nominal CP6 -> CP7 and CP7 -> CP8 are 447.214 and 424.264 mm.
 CAGE_TEST_WAYPOINTS = (
     ("turn", {"toward_mm": CAGE_ENTRY, "angle_tolerance_deg": 1.5}),
-    ("straight", {"target_map_mm": CAGE_ENTRY, "extend_mm": 50, "allowable_error_mm": 20}),
+    ("straight", {"target_map_mm": CAGE_ENTRY, "extend_mm": -50, "allowable_error_mm": 20}),
     ("turn", {"toward_mm": CAGE_LINE, "angle_tolerance_deg": 1.5}),
     # CAGE_LINE is the alignment point after backing away from the wall.
     # PC12 must trigger within the bounded approach.
@@ -53,8 +53,9 @@ TRACK_WAYPOINTS = LAUNCH_TO_CAGE_WAYPOINTS + (
     ("turn", {"toward_mm": CP3, "angle_tolerance_deg": 1.5}),
     ("straight", {"target_map_mm": CP3}),
     ("turn", {"toward_mm": CP4A, "angle_tolerance_deg": 1.0}),
-    ("straight", {"target_map_mm": CP4A}),
-    ("imu", {"via_mm": (CP4B, CP4C, CP4D), "until_mm": CP4A}),
+    ("straight", {"target_map_mm": CP4A, "allowable_error_mm": 75}),
+    ("imu", {"via_mm": (CP4B, CP4C, CP4D), "until_mm": CP4A,
+             "cp4_entry_anchor": True}),
     ("turn", {"toward_mm": CP5, "angle_tolerance_deg": 1.5}),
     ("straight", {"target_map_mm": CP5}),
     ("imu", {"until_mm": CP6, "radius_mm": 10, "stop_on_pass": True,
@@ -80,6 +81,8 @@ class GPS:
     LINE_WHEEL_TURN_WITHOUT_HEADING_M = 0.140 * radians(15)
     CP2_TAPE_RUN_M = 0.075
     CP2_HEADING_LIMIT_RAD = radians(20)
+    CP4_ENTRY_HEADING_LIMIT_RAD = radians(15)
+    CP4_ENTRY_X_WINDOW_M = 0.035
     NAV_TRIM_PULSE_MS = 60
     NAV_TRIM_BRAKE_MS = 240
     VIA_RADIUS_MM = 75
@@ -226,6 +229,8 @@ class GPS:
             self.cp2_lateral_limit_mm = args.get("cp2_lateral_limit_mm", 0)
             self.cp2_tape_start_x = None
             self.cp2_anchor_pending = False
+            self.cp4_entry_anchor = args.get("cp4_entry_anchor", False)
+            self.cp4_entry_samples = 0
             if self.line_stop_on_pass:
                 dx = self.line_target[0] - self.x_m * 1000
                 dy = self.line_target[1] - self.y_m * 1000
@@ -318,6 +323,8 @@ class GPS:
         error_sq = dx * dx + dy * dy
         in_radius = error_sq <= self.line_radius_mm * self.line_radius_mm
         following = task.state == task.FOLLOW_TARGET and task.on_line
+        if self.cp4_entry_anchor:
+            self._confirm_cp4_entry(following)
         if self.cp2_lateral_limit_mm:
             if not following:
                 self.cp2_tape_start_x = None
@@ -382,6 +389,22 @@ class GPS:
         self.y_m = self.line_target[1] / 1000
         self.shared.update_position(self.x_m, self.y_m, self.shared.heading_rad,
                                     self.shared.imu_heading_rad)
+
+    def _confirm_cp4_entry(self, following):
+        west_error = self._wrap_pi(self.shared.heading_rad - pi)
+        if (abs(self.x_m - CP4A[0] / 1000) > self.CP4_ENTRY_X_WINDOW_M or
+                not self._near(CP4A, self.VIA_RADIUS_MM) or
+                abs(west_error) > self.CP4_ENTRY_HEADING_LIMIT_RAD):
+            self.cp4_entry_anchor = False
+            return
+        self.cp4_entry_samples = self.cp4_entry_samples + 1 if following else 0
+        if self.cp4_entry_samples >= 3:
+            self.cp4_entry_anchor = False
+            if abs(self.y_m * 1000 - CP4A[1]) > self.line_radius_mm:
+                # The westbound approach tape establishes CP4A's map Y.
+                self.y_m = CP4A[1] / 1000
+                self.shared.update_position(self.x_m, self.y_m, self.shared.heading_rad,
+                                            self.shared.imu_heading_rad)
 
     def _motion_done(self, now):
         task = self.tasks[self.action]
