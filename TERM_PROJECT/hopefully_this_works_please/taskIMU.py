@@ -1,6 +1,6 @@
 """One steering task for tape following and the CP0 lane change."""
 
-from math import isfinite, pi, sin
+from math import cos, isfinite, pi, sin
 from time import ticks_ms, ticks_diff
 
 
@@ -23,15 +23,23 @@ class TaskIMU:
     DEPART_AFTER_MS = 800
     TURN_BACK_AT_M = 0.100
     MANEUVER_TIMEOUT_MS = 8500
+    MAP_LANE_TIMEOUT_MS = 16_000
+    MAP_TURN_BACK_LEAD_M = 0.120
+    MAP_CAPTURE_TOL_M = 0.025
     YAW_RATE_RAD_S = 0.5
     YAW_KP = 2.0
+    LANE_HEADING_KP = 4.0
     MAX_YAW_CORRECTION = 1.5
-    WHITE_MAX_TOTAL_WEIGHT = 0.20
+    DEPART_HEADING_RAD = 0.80
+    APPROACH_HEADING_RAD = 0.24
+    SEARCH_OUTER_M = 0.212   # The CP1 tape is 200 mm from the launch tape.
+    SEARCH_INNER_M = 0.160
     WHITE_CONFIRM_SAMPLES = 3
-    TARGET_MIN_TOTAL_WEIGHT = 0.50
-    TARGET_REACQUIRE_MIN_M = 0.16
+    TARGET_REACQUIRE_MIN_M = 0.13
     TARGET_ALIGN_MAX_RAD = 0.35
     TARGET_CONFIRM_SAMPLES = 3
+    LAUNCH_HEADING_LIMIT_RAD = 0.15
+    WRONG_DEPARTURE_RAD = 0.09
     EDGE_MM = 8.0
     SEARCH_MS = 420
     CENTER_LOSS_MS = 120
@@ -56,9 +64,28 @@ class TaskIMU:
         self.max_correction = self.MAX_CORRECTION_RAD_S
         self.yaw_damping = self.YAW_DAMPING
 
-    def start(self, lane_change=False, lane_direction=LANE_DIRECTION):
+    def start(self, lane_change=False, lane_direction=LANE_DIRECTION, depart_at_mm=None,
+              reacquire_at_y_mm=None):
         if self.running or lane_direction not in (-1, 1):
             raise ValueError("Invalid line-follow request")
+        self.depart_gate_m = None
+        self.reacquire_y_m = None
+        if reacquire_at_y_mm is not None:
+            if not lane_change or not isfinite(reacquire_at_y_mm):
+                raise ValueError("Invalid map Y for lane reacquisition")
+            self.reacquire_y_m = reacquire_at_y_mm / 1000
+        if depart_at_mm is not None:
+            if not lane_change:
+                raise ValueError("Departure waypoint requires a lane change")
+            x_mm, y_mm = depart_at_mm
+            if not isfinite(x_mm) or not isfinite(y_mm):
+                raise ValueError("Invalid lane departure waypoint")
+            heading = self.shared.heading_rad
+            self.depart_axis_x, self.depart_axis_y = cos(heading), sin(heading)
+            self.depart_gate_m = (x_mm * self.depart_axis_x + y_mm * self.depart_axis_y) / 1000
+            self.launch_heading = heading
+            if self._ready_to_depart(ticks_ms()):
+                raise ValueError("Lane departure point must be ahead of launch")
         if not self.shared.begin_task("imu"):
             raise RuntimeError("Another behavior owns the wheel requests")
         self.running = True
@@ -67,7 +94,8 @@ class TaskIMU:
         self.on_line = False
         self.lane_direction = lane_direction
         self.start_ms = ticks_ms()
-        self.base_speed = self.LANE_SPEED_RAD_S if lane_change else self.CRUISE_RAD_S
+        self.cruise_speed = self.LANE_SPEED_RAD_S if lane_change else self.CRUISE_RAD_S
+        self.base_speed = self.cruise_speed
         self.filtered_centroid = None
         self.filtered_yaw_rate = 0.0
         self.previous_correction = 0.0
@@ -77,13 +105,19 @@ class TaskIMU:
         self.edge_demand = 0.0
         self.normal_slew = 0.0 if lane_change else self.WHEEL_SLEW_RAD_S2
         self.sensor.centroid_mm = None
-        self.sensor.robust_centroid = not lane_change
+        self.sensor.robust_centroid = not lane_change or depart_at_mm is not None
         self.state = self.FOLLOW_START if lane_change else self.FOLLOW_TARGET
         for wheel in self.wheels:
             wheel.brake_at_zero = True
             wheel.drive_in_request_direction = True
-        if not lane_change:
+        if not lane_change or depart_at_mm is not None:
             self._use_tape_tracking_feedback()
+
+    def _ready_to_depart(self, now):
+        if self.depart_gate_m is None:
+            return ticks_diff(now, self.start_ms) >= self.DEPART_AFTER_MS
+        x, y = self.gps.get_coordinates()
+        return x * self.depart_axis_x + y * self.depart_axis_y >= self.depart_gate_m
 
     def _use_tape_tracking_feedback(self):
         self.normal_slew = self.WHEEL_SLEW_RAD_S2
@@ -93,6 +127,9 @@ class TaskIMU:
             # Preserve the filtered encoder feedback used to tune tape steering.
             # The observers still run for GPS dead reckoning.
             wheel.use_observer_feedback = False
+
+    def limit_line_speed(self, speed):
+        self.base_speed = min(self.cruise_speed, speed)
 
     def stop(self, reason="operator", brake=False):
         self.running = False
@@ -108,48 +145,95 @@ class TaskIMU:
             wheel.velocity_slew_rad_s2 = self.wheel_slew[index]
         self.shared.complete_task("imu")
 
-    def _request_yaw_rate(self, desired_rate):
-        correction = self.YAW_KP * (desired_rate - self.gps.yaw_rate_rad_s())
+    def _steer_forward(self, correction):
         correction = max(-self.MAX_YAW_CORRECTION, min(self.MAX_YAW_CORRECTION, correction))
         self.left_data.velocity_setpoint = min(0.0, -self.base_speed + correction)
         self.right_data.velocity_setpoint = min(0.0, -self.base_speed - correction)
 
-    def _lane_step(self, now, centroid):
-        if ticks_diff(now, self.turn_start_ms) >= self.MANEUVER_TIMEOUT_MS:
-            raise RuntimeError("Lane-change tape was not acquired")
-        weight = self.sensor.total_weight
-        self.white_count = self.white_count + 1 if weight <= self.WHITE_MAX_TOTAL_WEIGHT else 0
-        if self.white_count >= self.WHITE_CONFIRM_SAMPLES:
-            self.cleared_start_line = True
+    def _launch_straight(self):
+        error = (self.launch_heading - self.shared.heading_rad + pi) % (2 * pi) - pi
+        if abs(error) > self.LAUNCH_HEADING_LIMIT_RAD:
+            raise RuntimeError("Launch heading drifted before the lane change")
+        self._steer_forward(self.LANE_HEADING_KP * error)
 
+    def _lane_step(self, now, centroid):
         dt_ms = ticks_diff(now, self.previous_ms)
         if dt_ms <= 0 or dt_ms > 200:
             raise RuntimeError("Missed lane-change steering deadline")
         self.previous_ms = now
         relative_heading = (self.gps.heading_rad() - self.heading_start + pi) % (2 * pi) - pi
-        forward_speed = 0.5 * self.gps.forward_sign * self.gps.wheel_radius_m * (
-            self.left_data.measured_speed_rad_s + self.right_data.measured_speed_rad_s
-        )
-        self.y_estimate_m += forward_speed * sin(relative_heading) * dt_ms / 1000
-        lateral_travel = self.lane_direction * self.y_estimate_m
-        if self.state == self.DEPART and lateral_travel >= self.TURN_BACK_AT_M:
+        if self.reacquire_y_m is None:
+            forward_speed = 0.5 * self.gps.forward_sign * self.gps.wheel_radius_m * (
+                self.left_data.measured_speed_rad_s + self.right_data.measured_speed_rad_s
+            )
+            self.y_estimate_m += forward_speed * sin(relative_heading) * dt_ms / 1000
+            lateral_travel = self.lane_direction * self.y_estimate_m
+            in_capture_band = lateral_travel >= self.TARGET_REACQUIRE_MIN_M
+        else:
+            map_y = self.shared.y_m
+            lateral_travel = self.map_y_direction * (map_y - self.depart_y_m)
+            in_capture_band = abs(self.reacquire_y_m - map_y) <= self.MAP_CAPTURE_TOL_M
+        self.lane_lateral_m = lateral_travel
+        self.lane_heading_rad = relative_heading
+        if ticks_diff(now, self.turn_start_ms) >= self.lane_timeout_ms:
+            phase = "departure" if self.state == self.DEPART else (
+                "return scan" if self.return_scan else "target approach")
+            raise RuntimeError("Lane tape not acquired during %s: lateral %.0f mm, heading %.1f deg, cleared %s, QTR peak %.2f" %
+                               (phase, 1000 * lateral_travel, relative_heading * 180 / pi,
+                                self.cleared_start_line, self.search_peak))
+
+        if not self.cleared_start_line:
+            self.white_count = self.white_count + 1 if centroid is None else 0
+            self.cleared_start_line = self.white_count >= self.WHITE_CONFIRM_SAMPLES
+        if self.state == self.DEPART and lateral_travel >= self.turn_back_at_m:
             self.state = self.TURN_BACK
-        if (self.state == self.TURN_BACK and self.cleared_start_line and
-                lateral_travel >= self.TARGET_REACQUIRE_MIN_M and
-                abs(relative_heading) <= self.TARGET_ALIGN_MAX_RAD and
-                centroid is not None and weight >= self.TARGET_MIN_TOTAL_WEIGHT):
+
+        in_capture_zone = self.state == self.TURN_BACK and in_capture_band
+        if in_capture_zone:
+            self.search_peak = max(self.search_peak, self.sensor.peak_weight)
+
+        # A robust centroid can qualify on a single edge sensor. Wait until
+        # the launch tape is cleared and the robot is aligned to capture it.
+        if (in_capture_zone and self.cleared_start_line and
+                abs(relative_heading) <= self.TARGET_ALIGN_MAX_RAD and centroid is not None):
             self.target_count += 1
         else:
             self.target_count = 0
 
         if self.target_count >= self.TARGET_CONFIRM_SAMPLES:
             self.state = self.FOLLOW_TARGET
-            self.sensor.robust_centroid = True
+            self.filtered_centroid = centroid
+            self.filtered_yaw_rate = self.gps.yaw_rate_rad_s()
+            self.previous_correction = self.edge_demand = 0.0
+            self.loss_started_ms = None
+            self.reacquire_samples = 0
             self._use_tape_tracking_feedback()
             self._follow_sample(centroid, now)
+            return
+
+        if self.state == self.DEPART:
+            if self.lane_direction * relative_heading < -self.WRONG_DEPARTURE_RAD:
+                raise RuntimeError("Lane departure heading moved opposite to the requested turn")
+            # Keep the departure bias in the requested direction even if
+            # the gyro transiently reports a yaw rate with the opposite sign.
+            remaining = max(0.0, self.DEPART_HEADING_RAD - self.lane_direction * relative_heading)
+            self._steer_forward(self.lane_direction * min(1.0, self.LANE_HEADING_KP * remaining))
+            return
+        elif self.target_count:
+            desired_heading = 0.0
         else:
-            direction = self.lane_direction if self.state == self.DEPART else -self.lane_direction
-            self._request_yaw_rate(direction * self.YAW_RATE_RAD_S)
+            # Scan across the expected lane, then make one shallow return
+            # pass if the first crossing did not yield a usable centroid.
+            if lateral_travel >= self.search_outer_m:
+                self.return_scan = True
+            if self.return_scan and lateral_travel <= self.search_inner_m:
+                raise RuntimeError("Lane tape missed on both passes: lateral %.0f mm, cleared %s, QTR peak %.2f" %
+                                   (1000 * lateral_travel, self.cleared_start_line, self.search_peak))
+            direction = -self.lane_direction if self.return_scan else self.lane_direction
+            desired_heading = direction * self.APPROACH_HEADING_RAD
+        rate = self.LANE_HEADING_KP * (desired_heading - relative_heading)
+        rate = max(-self.YAW_RATE_RAD_S, min(self.YAW_RATE_RAD_S, rate))
+        self._steer_forward(self.YAW_KP * (rate - self.gps.yaw_rate_rad_s()))
 
     def update(self):
         if not self.running:
@@ -158,14 +242,37 @@ class TaskIMU:
             now = ticks_ms()
             centroid = self.sensor.update()
             if self.state == self.FOLLOW_START:
-                if ticks_diff(now, self.start_ms) >= self.DEPART_AFTER_MS:
+                ready = self._ready_to_depart(now)
+                if not ready and self.depart_gate_m is not None:
+                    self._launch_straight()
+                elif ready and (centroid is not None or self.depart_gate_m is not None):
+                    if centroid is None:
+                        raise RuntimeError("Launch tape missing at GPS departure point")
                     self.state = self.DEPART
                     self.heading_start = self.gps.heading_rad()
+                    self.turn_back_at_m = self.TURN_BACK_AT_M
+                    self.search_outer_m = self.SEARCH_OUTER_M
+                    self.search_inner_m = self.SEARCH_INNER_M
+                    self.lane_timeout_ms = self.MANEUVER_TIMEOUT_MS
+                    if self.reacquire_y_m is not None:
+                        self.depart_y_m = self.shared.y_m
+                        self.map_y_direction = self.lane_direction if cos(self.shared.heading_rad) >= 0 else -self.lane_direction
+                        offset = self.map_y_direction * (self.reacquire_y_m - self.depart_y_m)
+                        if offset <= self.MAP_CAPTURE_TOL_M:
+                            raise ValueError("Lane target Y must be on the departure side of the launch tape")
+                        self.turn_back_at_m = max(0.0, offset - self.MAP_TURN_BACK_LEAD_M)
+                        self.search_outer_m = offset + 0.012
+                        self.search_inner_m = offset - self.MAP_CAPTURE_TOL_M
+                        self.lane_timeout_ms = self.MAP_LANE_TIMEOUT_MS
                     self.y_estimate_m = 0.0
+                    self.lane_lateral_m = self.lane_heading_rad = self.search_peak = 0.0
+                    self.return_scan = False
                     self.turn_start_ms = self.previous_ms = now
                     self.white_count = self.target_count = 0
                     self.cleared_start_line = self.on_line = False
-                    self._request_yaw_rate(self.lane_direction * self.YAW_RATE_RAD_S)
+                    self.sensor.robust_centroid = True
+                    self.sensor.centroid_mm = None
+                    self._steer_forward(self.lane_direction)
                 else:
                     self._follow_sample(centroid, now)
             elif self.state == self.FOLLOW_TARGET:

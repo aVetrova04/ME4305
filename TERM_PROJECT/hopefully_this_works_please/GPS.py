@@ -1,11 +1,13 @@
 """Map dead reckoning and cooperative control of the course."""
 
-from math import atan2, cos, degrees, isfinite, pi, radians, sin
+from math import atan2, cos, degrees, isfinite, pi, radians, sin, sqrt
 from time import ticks_diff, ticks_ms
 
 GPS_PERIOD_MS = 20
 MAP_ORIGIN_MM = (100, 800)
 
+LANE_DEPARTURE_MM = (400, 800)
+LANE_REACQUIRE_Y_MM = 600
 CP1 = (1300, 600)
 CP2 = (2075, 800)
 CAGE_ENTRY = (2000, 475)
@@ -23,12 +25,12 @@ CP7 = (400, 500)
 # X increases right and Y increases up on the 25 mm track grid.
 # Each row completes before the following row can request the wheels.
 # "toward_mm" derives a relative CCW turn from the live position and heading.
-# Nominal CP1 -> CP2 is 14.47 deg / 800.391 mm. CP2 -> cage is 333.631 mm.
+# The tape curves from CP1 to CP2 before the cage approach.
 # Nominal CP6 -> CP7 and CP7 -> CP8 are 447.214 and 424.264 mm.
 TRACK_WAYPOINTS = (
-    ("imu", {"lane_change": True, "until_mm": CP1}),
-    ("turn", {"toward_mm": CP2}),
-    ("straight", {"target_map_mm": CP2}),
+    ("imu", {"lane_change": True, "depart_at_mm": LANE_DEPARTURE_MM,
+             "reacquire_at_y_mm": LANE_REACQUIRE_Y_MM, "until_mm": CP2,
+             "stop_on_pass": True}),
     ("turn", {"toward_mm": CAGE_ENTRY}),
     ("straight", {"target_map_mm": CAGE_ENTRY}),
     ("turn", {"heading_deg": 180}),
@@ -46,12 +48,13 @@ TRACK_WAYPOINTS = (
     ("imu", {"via_mm": (CP4B, CP4C, CP4D), "until_mm": CP4A}),
     ("turn", {"toward_mm": CP5}),
     ("straight", {"target_map_mm": CP5}),
-    ("imu", {"until_mm": CP6}),
+    ("imu", {"until_mm": CP6, "radius_mm": 10, "stop_on_pass": True}),
     ("turn", {"toward_mm": CP7}),
     ("straight", {"target_map_mm": CP7}),
     ("turn", {"toward_mm": MAP_ORIGIN_MM}),
     ("straight", {"target_map_mm": MAP_ORIGIN_MM}),
 )
+CP2_TEST_WAYPOINTS = TRACK_WAYPOINTS[:1]
 
 
 class GPS:
@@ -60,9 +63,16 @@ class GPS:
     REQUEST_TIMEOUT_MS = 1000
     LINE_TIMEOUT_MS = 55_000
     LINE_RADIUS_MM = 30
+    LINE_APPROACH_MM = 180.0
+    LINE_APPROACH_RAD_S = 1.1
+    LINE_MIN_PROGRESS_MM = 12.0
+    LINE_PROGRESS_TIMEOUT_MS = 5000
+    LINE_HEADING_CHANGE_RAD = radians(0.5)
+    LINE_WHEEL_TURN_WITHOUT_HEADING_M = 0.140 * radians(15)
     VIA_RADIUS_MM = 75
     SETTLE_SPEED_RAD_S = 0.45
     LINE_SETTLE_MS = 100
+    LINE_SETTLE_DRIFT_M = 0.0005
     SETTLE_TIMEOUT_MS = 1200
     WALL_STOP_MS = 120
     WALL_BACKUP_MM = 100
@@ -72,7 +82,7 @@ class GPS:
 
     def __init__(self, imu, left_observer, right_observer, shared, wheels,
                  waypoints=TRACK_WAYPOINTS, origin_mm=MAP_ORIGIN_MM,
-                 initial_heading_rad=0.0):
+                 initial_heading_rad=0.0, recover_on_wall=True):
         self.imu = imu
         self.left_observer = left_observer
         self.right_observer = right_observer
@@ -81,6 +91,7 @@ class GPS:
         self.waypoints = tuple(waypoints)
         self.origin_mm = origin_mm
         self.initial_heading_rad = initial_heading_rad
+        self.recover_on_wall = recover_on_wall
         self.wheel_radius_m = self.WHEEL_RADIUS_M
         self.forward_sign = self.FORWARD_SIGN
         self.x_m, self.y_m = origin_mm[0] / 1000, origin_mm[1] / 1000
@@ -119,8 +130,10 @@ class GPS:
         return measured * self.wheel_radius_m + max(-bound, min(bound, correction))
 
     def _mean_wheel_position_m(self):
-        return 0.5 * (self._wheel_position_m(self.left_observer) +
-                      self._wheel_position_m(self.right_observer))
+        left = self._wheel_position_m(self.left_observer)
+        right = self._wheel_position_m(self.right_observer)
+        self.wheel_difference_m = right - left
+        return 0.5 * (left + right)
 
     def start(self, tasks):
         if self.running:
@@ -174,9 +187,27 @@ class GPS:
         name, args = self.waypoints[self.index]
         if name == "imu":
             self.line_target = args["until_mm"]
+            self.line_radius_mm = float(args.get("radius_mm", self.LINE_RADIUS_MM))
+            if not isfinite(self.line_radius_mm) or self.line_radius_mm <= 0:
+                raise ValueError("Line endpoint radius must be positive")
             self.line_via = args.get("via_mm", ())
             self.line_via_index = 0
-            self._request(name, {"lane_change": args.get("lane_change", False)}, now)
+            self.line_stop_on_pass = args.get("stop_on_pass", False)
+            if self.line_stop_on_pass:
+                dx = self.line_target[0] - self.x_m * 1000
+                dy = self.line_target[1] - self.y_m * 1000
+                length = sqrt(dx * dx + dy * dy)
+                self.line_axis_x, self.line_axis_y = (dx / length, dy / length) if length else (0.0, 0.0)
+                self.line_remaining_mark_mm = length
+                self.line_progress_ms = now
+                self.line_heading_reference = self.shared.heading_rad
+                self.line_wheel_reference_m = self.wheel_difference_m
+            request = {"lane_change": args.get("lane_change", False)}
+            if "depart_at_mm" in args:
+                request["depart_at_mm"] = args["depart_at_mm"]
+            if "reacquire_at_y_mm" in args:
+                request["reacquire_at_y_mm"] = args["reacquire_at_y_mm"]
+            self._request(name, request, now)
         elif name == "turn":
             if "desired_angle_deg" in args:
                 angle = args["desired_angle_deg"]
@@ -206,11 +237,15 @@ class GPS:
     def _line_done(self, task, now):
         if self.line_brake_ms is not None:
             if self._wheels_settled():
-                if self.line_still_ms is None:
+                if (self.line_still_ms is None or
+                        abs(self.x_m - self.line_still_x) +
+                        abs(self.y_m - self.line_still_y) > self.LINE_SETTLE_DRIFT_M):
                     self.line_still_ms = now
+                    self.line_still_x, self.line_still_y = self.x_m, self.y_m
                 elif ticks_diff(now, self.line_still_ms) >= self.LINE_SETTLE_MS:
-                    if not self._near(self.line_target, self.LINE_RADIUS_MM):
-                        raise RuntimeError("Line endpoint outside GPS radius after braking")
+                    if not self._near(self.line_target, self.line_radius_mm):
+                        raise RuntimeError("Line endpoint outside %.1f mm GPS radius after braking" %
+                                           self.line_radius_mm)
                     task.stop("gps_handoff")
                     return True
             else:
@@ -223,15 +258,42 @@ class GPS:
             raise RuntimeError("Line following ended early (%s)" % (task.error or task.stop_reason))
         if ticks_diff(now, self.phase_ms) >= self.LINE_TIMEOUT_MS:
             raise RuntimeError("GPS line waypoint timed out")
+        dx = self.line_target[0] - self.x_m * 1000
+        dy = self.line_target[1] - self.y_m * 1000
+        passed = False
+        if self.line_stop_on_pass:
+            delta_heading = self._wrap_pi(self.shared.heading_rad - self.line_heading_reference)
+            if abs(delta_heading) >= self.LINE_HEADING_CHANGE_RAD:
+                self.line_heading_reference = self.shared.heading_rad
+                self.line_wheel_reference_m = self.wheel_difference_m
+            elif abs(self.wheel_difference_m - self.line_wheel_reference_m) >= self.LINE_WHEEL_TURN_WITHOUT_HEADING_M:
+                raise RuntimeError("IMU heading stayed flat while the wheel encoders indicated a turn")
+            remaining = dx * self.line_axis_x + dy * self.line_axis_y
+            passed = remaining <= 0.0
+            if passed and (not task.on_line or not self._near(self.line_target, self.line_radius_mm)):
+                raise RuntimeError("Passed line target without confirmed tape within %.1f mm" %
+                                   self.line_radius_mm)
+            if self.line_remaining_mark_mm - remaining >= self.LINE_MIN_PROGRESS_MM:
+                self.line_remaining_mark_mm = remaining
+                self.line_progress_ms = now
+            elif not passed and ticks_diff(now, self.line_progress_ms) >= self.LINE_PROGRESS_TIMEOUT_MS:
+                raise RuntimeError("Line follow made less than 12 mm progress in 5 s")
         if task.state != task.FOLLOW_TARGET or not task.on_line:
             return False
         if self.line_via_index < len(self.line_via):
             if self._near(self.line_via[self.line_via_index], self.VIA_RADIUS_MM):
                 self.line_via_index += 1
-        elif self._near(self.line_target, 0.75 * self.LINE_RADIUS_MM):
-            task.stop("gps_handoff", brake=True)
-            self.line_brake_ms = now
-            self.line_still_ms = None
+        else:
+            error_sq = dx * dx + dy * dy
+            brake_radius = 0.75 * self.line_radius_mm
+            if passed or error_sq <= brake_radius * brake_radius:
+                task.stop("gps_handoff", brake=True)
+                self.line_brake_ms = now
+                self.line_still_ms = None
+            elif self.line_stop_on_pass and error_sq < self.LINE_APPROACH_MM * self.LINE_APPROACH_MM:
+                fraction = sqrt(error_sq) / self.LINE_APPROACH_MM
+                speed = self.LINE_APPROACH_RAD_S
+                task.limit_line_speed(speed + (task.cruise_speed - speed) * fraction)
         return False
 
     def _motion_done(self, now):
@@ -256,6 +318,10 @@ class GPS:
         self.action = None
 
     def _begin_wall_recovery(self, now):
+        if not self.recover_on_wall:
+            self.error = "Bumper contact during the CP2 test"
+            self.stop("wall_contact")
+            return
         self.expected_wall = (self.index < len(self.waypoints) and
                               self.waypoints[self.index][0] == "wall" and
                               self.action == "straight")
@@ -324,7 +390,7 @@ class GPS:
                 self.completed = True
                 self.running = False
         except Exception as exc:
-            self.error = str(exc)
+            self.error = exc
             self.stop("gps_error")
 
     def stop(self, reason="operator"):
