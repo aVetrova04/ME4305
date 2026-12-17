@@ -5,8 +5,8 @@ from time import ticks_add, ticks_diff, ticks_ms
 import gc
 
 
-# PC12 has passed the sensor-only check. Use "wall_sensor" to repeat it.
-GPS_TEST = "wall"
+# Use "lane" for the separate lane-change preset.
+GPS_TEST = "imu_line"
 
 
 def _boot_heap(stage):
@@ -23,6 +23,12 @@ if GPS_TEST in ("turn", "wall"):
     _boot_heap("before taskturn")
     from taskturn import TaskTurn
     _boot_heap("taskturn loaded")
+if GPS_TEST in ("line", "lane", "imu_line"):
+    _boot_heap("before taskline")
+    from taskline import TaskLine
+if GPS_TEST in ("lane", "imu_line"):
+    _boot_heap("before taskIMU")
+    from taskIMU import TaskIMU
 _boot_heap("before GPS")
 from GPS import GPS, GPS_PERIOD_MS, MAP_ORIGIN_MM
 _boot_heap("navigation loaded")
@@ -34,6 +40,13 @@ IMU_YAW_RATE_SIGN = 1          # Confirm yaw rate is positive during a physical 
 GATE_RADIUS_MM = 12
 LINE_SETTINGS = {"base_speed": 2.5, "kp_line": 0.12, "max_correction": 1.2}
 LINE_YAW_DAMPING = 0.35
+IMU_LINE_START_MM = (1100, 100)
+IMU_LINE_TARGET_MM = (200, 100)
+IMU_LINE_RADIUS_MM = 10
+IMU_LINE_TIMEOUT_MS = 55_000
+IMU_LINE_MOTOR_KP = 2.0
+IMU_LINE_MOTOR_KI = 0.018
+IMU_LINE_HEADING_RAD = 3.141592653589793  # Launch facing decreasing map X.
 START_X, START_Y = MAP_ORIGIN_MM
 TRAVEL_TARGET_MM = (START_X + 80, START_Y)
 TURN_TEST_ANGLES_DEG = (15, -15, 45, -45, 90, -90)
@@ -47,6 +60,13 @@ GPS_TEST_ROUTES = {
     ),
     "line": (
         (START_X, START_Y, "line", dict(LINE_SETTINGS, until_mm=TRAVEL_TARGET_MM)),
+    ),
+    "imu_line": (
+        IMU_LINE_START_MM + ("imu", dict(
+            LINE_SETTINGS, base_speed=1.75, kp_line=-0.065,
+            follow_only=True, until_mm=IMU_LINE_TARGET_MM,
+            settled_radius_mm=IMU_LINE_RADIUS_MM,
+        )),
     ),
     "turn": tuple((START_X, START_Y, "turn", {"desired_angle_deg": TURN_TEST_SIGN * angle})
                   for angle in (TURN_TEST_ANGLES_DEG if TURN_TEST_ANGLE_DEG is None
@@ -198,6 +218,28 @@ def _make_wall(shared):
     return TaskWall(SwitchDriver(queue, pins), queue, shared, pins)
 
 
+def _make_line_sensor(robust=False):
+    from line_sensor import LineSensor, CHANNELS
+    from line_calibration import load_calibration
+
+    calibration = load_calibration("line_calibration.json", CHANNELS, min_span=10)
+    sensor = LineSensor(LINE_SENSOR_PINS, calibration["black"], calibration["white"])
+    sensor.robust_centroid = robust
+    return sensor, calibration
+
+
+def _check_line_sensor():
+    sensor, _ = _make_line_sensor(robust=True)
+    print("QTR check. Press and release B1, then move tape from the robot's left across to its right.")
+    wait_for_b1(Switch())
+    deadline = ticks_add(ticks_ms(), 8000)
+    while ticks_diff(deadline, ticks_ms()) > 0:
+        centroid = sensor.update()
+        print("QTR centroid mm", centroid, "weight", sensor.total_weight,
+              "peak", sensor.peak_weight)
+        delay(250)
+
+
 def _check_wall_sensor(shared):
     wall = _make_wall(shared)
     try:
@@ -247,6 +289,9 @@ def main():
     if GPS_TEST == "wheels":
         _check_raised_wheels(*_motor_hardware())
         return
+    if GPS_TEST == "imu_line_sensor":
+        _check_line_sensor()
+        return
     if GPS_TEST == "wall_sensor":
         from share import SharedData
 
@@ -280,12 +325,13 @@ def main():
 
     if MOTOR_PERIOD_MS != OBSERVER_PERIOD_MS:
         raise ValueError("Motor task period and observer design must match")
+    imu_line = GPS_TEST == "imu_line"
     left_motor, right_motor, left_encoder, right_encoder = _motor_hardware()
     left_data = MotorData(allocate_capture=False)
     right_data = MotorData(allocate_capture=False)
     for data in (left_data, right_data):
-        data.kp = MOTOR_KP
-        data.ki = MOTOR_KI
+        data.kp = IMU_LINE_MOTOR_KP if imu_line else MOTOR_KP
+        data.ki = IMU_LINE_MOTOR_KI if imu_line else MOTOR_KI
         data.v_min = -MOTOR_LIMIT_V
         data.v_max = MOTOR_LIMIT_V
     left_motor_task = TaskMotor(
@@ -302,6 +348,9 @@ def main():
               waypoints=GPS_TEST_ROUTES[GPS_TEST],
               ticks_per_wheel_revolution=TICKS_PER_WHEEL_REVOLUTION,
               map_y_sign=MAP_Y_SIGN, gate_radius_mm=GATE_RADIUS_MM,
+              origin_mm=IMU_LINE_START_MM if imu_line else MAP_ORIGIN_MM,
+              initial_heading_rad=IMU_LINE_HEADING_RAD if imu_line else 0.0,
+              timeout_ms=IMU_LINE_TIMEOUT_MS if imu_line else 25_000,
               recover_on_bumper=GPS_TEST == "wall")
     behaviors = {}
     straight = None
@@ -329,22 +378,15 @@ def main():
             turn = TaskTurn(imu, left_data, right_data, shared)
             behaviors["turn"] = turn
             jobs.append([STEERING_PERIOD_MS, 0, turn.taskturn_gen_fcn()])
-        if GPS_TEST in ("line", "lane"):
-            from line_sensor import LineSensor, CHANNELS
-            from line_calibration import load_calibration
-            from taskline import TaskLine
-
-            calibration = load_calibration("line_calibration.json", CHANNELS, min_span=10)
-            sensor = LineSensor(LINE_SENSOR_PINS, calibration["black"], calibration["white"])
+        if GPS_TEST in ("line", "lane", "imu_line"):
+            sensor, calibration = _make_line_sensor(robust=imu_line)
             line = TaskLine(sensor, left_data, right_data, calibration, shared,
-                            imu=imu, yaw_damping=LINE_YAW_DAMPING)
+                            imu=imu, yaw_damping=0.24 if imu_line else LINE_YAW_DAMPING)
             # TaskIMU starts this same line task while following either tape.
             jobs.append([STEERING_PERIOD_MS, 0, line.taskline_gen_fcn()])
             if GPS_TEST == "line":
                 behaviors["line"] = line
             else:
-                from taskIMU import TaskIMU
-
                 lane = TaskIMU(imu, line, left_data, right_data, shared)
                 behaviors["imu"] = lane
                 jobs.append([STEERING_PERIOD_MS, 0, lane.taskimu_gen_fcn()])
@@ -357,9 +399,16 @@ def main():
             print("Relative turns in degrees (positive CW):",
                   tuple(TURN_TEST_SIGN * row[3]["desired_angle_deg"]
                         for row in GPS_TEST_ROUTES["turn"]))
+        elif imu_line:
+            print("Center QTR over the tape at", IMU_LINE_START_MM,
+                  "facing -X toward", IMU_LINE_TARGET_MM, "mm.")
+            print("Line wheel PI Kp %.2f Ki %.3f, time limit %d s" %
+                  (IMU_LINE_MOTOR_KP, IMU_LINE_MOTOR_KI, IMU_LINE_TIMEOUT_MS // 1000))
         if wall_led is not None:
             print("When the green LED lights, press and release the PC12 bumper.")
         wait_for_b1(Switch())
+        if imu_line:
+            delay(250)  # Allow the chassis to settle after the button press.
         wall.update()
         next(left_steps)
         next(right_steps)
@@ -401,6 +450,23 @@ def main():
         print("%s %s at (%.1f, %.1f) mm" % (event, action, x_mm, y_mm))
     if straight is not None:
         _report_straight(straight, gps)
+    if imu_line:
+        from math import degrees, sqrt
+
+        x, y = gps.get_coordinates()
+        dx = x * 1000 - IMU_LINE_TARGET_MM[0]
+        dy = y * 1000 - IMU_LINE_TARGET_MM[1]
+        print("Line GPS endpoint (%.1f, %.1f) mm, error %.1f mm (limit %d mm)" %
+              (x * 1000, y * 1000, sqrt(dx * dx + dy * dy), IMU_LINE_RADIUS_MM))
+        print("Line reacquisitions", getattr(line, "reacquisitions", 0))
+        print("Line driving time %.1f s" % (line.elapsed_ms / 1000))
+        print("Line last QTR centroid mm", line.centroid_mm,
+              "peak", getattr(line.sensor, "peak_weight", None))
+        if hasattr(gps, "line_travel_m"):
+            print("Line travel %.1f mm, yaw IMU %+.1f deg, wheels %+.1f deg (140 mm track)" %
+                  (gps.line_travel_m * 1000, degrees(gps.line_imu_yaw_rad),
+                   degrees(gps.line_wheel_yaw_rad)))
+            print("Line Y using wheel yaw only %.1f mm" % (gps.line_wheel_y_m * 1000))
     if GPS_TEST in ("turn", "wall"):
         from math import degrees
 

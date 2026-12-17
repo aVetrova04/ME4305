@@ -63,8 +63,9 @@ class TaskIMU:
         self.cleared_start_line = False
 
     def start(self, base_speed, kp_line, max_correction,
-              lane_direction=None, gps_handoff=False, stop_on_acquire=False):
-        """Change lanes and follow the target line until the selected endpoint."""
+              lane_direction=None, gps_handoff=False, stop_on_acquire=False,
+              follow_only=False):
+        """Follow the current line or change lanes before following the target line."""
         if self.running or self.line_task.running:
             raise RuntimeError("A steering task is already running")
         base_speed, kp_line, max_correction = line_settings(
@@ -79,7 +80,7 @@ class TaskIMU:
                 raise RuntimeError("Another behavior owns the wheel requests")
         self.go = False
         self.lane_direction = lane_direction
-        self.gps_handoff = gps_handoff
+        self.gps_handoff = gps_handoff or follow_only
         self.stop_on_acquire = stop_on_acquire
         self.base_speed = base_speed
         self.kp_line = kp_line
@@ -97,16 +98,17 @@ class TaskIMU:
         # TaskIMU owns the behavior; its line-following phase is subordinate.
         try:
             self.line_task.start(
-                base_speed, kp_line, max_correction, claim=False
+                base_speed, kp_line, max_correction, claim=False,
+                smooth_follow=follow_only,
             )
         except Exception:
             if self.shared is not None:
                 self.shared.complete_task("imu")
             raise
-        self.state = self.FOLLOW_START
+        self.state = self.FOLLOW_TARGET if follow_only else self.FOLLOW_START
         self.running = True
 
-    def stop(self, reason="operator"):
+    def stop(self, reason="operator", brake=False):
         self.go = False
         if self.shared is not None:
             self.shared.complete_task("imu")
@@ -114,9 +116,14 @@ class TaskIMU:
             self.line_task.stop(reason)
         self.left_data.velocity_setpoint = 0.0
         self.right_data.velocity_setpoint = 0.0
+        self.left_data.brake_at_zero = brake
+        self.right_data.brake_at_zero = brake
         self.running = False
         self.state = self.DONE
         self.stop_reason = reason
+
+    def limit_line_speed(self, speed):
+        self.line_task.base_speed = min(self.base_speed, speed)
 
     def _request_yaw_rate(self, desired_rate):
         error = desired_rate - self.imu.yaw_rate_rad_s()
@@ -263,6 +270,7 @@ class TaskIMU:
                         else:
                             self.bar_count = 0
                         if not self.line_task.running:
+                            self.error = self.line_task.error
                             self.stop("target_line_lost")
                         elif self.stop_on_acquire:
                             self.stop("target_acquired")

@@ -24,13 +24,23 @@ class GPS:
     WALL_BACKUP_MM = 100
     WALL_BACKUP_ERROR_MM = 5
     WALL_TURN_DEG = 90  # Internal CCW-positive convention. Operator display: -90 CW-positive.
+    LINE_APPROACH_MM = 120.0
+    LINE_APPROACH_SPEED_RAD_S = 1.1
+    LINE_SETTLE_SPEED_RAD_S = 0.45
+    LINE_SETTLE_DRIFT_M = 0.0005
+    LINE_SETTLE_MS = 180
+    LINE_SETTLE_TIMEOUT_MS = 1200
+    LINE_MAX_HEADING_SWEEP_RAD = math.radians(210.0)
+    LINE_PROGRESS_MM = 12.0
+    LINE_PROGRESS_TIMEOUT_MS = 5000
+    DIAGNOSTIC_TRACK_M = 0.140
 
     def __init__(self, imu, left_encoder, right_encoder, shared,
                  waypoints=(), wheel_radius_m=DEFAULT_WHEEL_RADIUS_M,
                  ticks_per_wheel_revolution=1440,
                  forward_sign=DEFAULT_FORWARD_SIGN, origin_mm=MAP_ORIGIN_MM,
                  map_y_sign=1, gate_radius_mm=15, timeout_ms=25_000,
-                 recover_on_bumper=True):
+                 recover_on_bumper=True, initial_heading_rad=0.0):
         if wheel_radius_m <= 0 or ticks_per_wheel_revolution <= 0:
             raise ValueError("Wheel radius and ticks per revolution must be positive")
         if forward_sign not in (-1, 1) or map_y_sign not in (-1, 1):
@@ -47,6 +57,9 @@ class GPS:
         self.forward_sign = forward_sign
         self.map_y_sign = map_y_sign
         self.origin_mm = origin_mm
+        if not math.isfinite(initial_heading_rad):
+            raise ValueError("Initial map heading must be finite")
+        self.initial_heading_rad = self._wrap_pi(initial_heading_rad)
         self.metres_per_tick = 2.0 * math.pi * wheel_radius_m / ticks_per_wheel_revolution
         self.gate_radius_mm = gate_radius_mm
         self.timeout_ms = timeout_ms
@@ -91,13 +104,14 @@ class GPS:
         if self.shared.wall_pressed:
             raise RuntimeError("Release the bumper before starting")
         self.tasks = tasks
-        self.origin_heading_rad = self._read_heading()
-        self.previous_heading_rad = 0.0
+        imu_heading = self._read_heading()
+        self.origin_heading_rad = imu_heading - self.initial_heading_rad
+        self.previous_heading_rad = self.initial_heading_rad
         self.previous_left_ticks = self._encoder_position(self.left_encoder)
         self.previous_right_ticks = self._encoder_position(self.right_encoder)
         self.x_m = self.origin_mm[0] / 1000.0
         self.y_m = self.origin_mm[1] / 1000.0
-        self.shared.update_position(self.x_m, self.y_m, 0.0, self.origin_heading_rad)
+        self.shared.update_position(self.x_m, self.y_m, self.initial_heading_rad, imu_heading)
         self.shared.clear_wall_flag()
         self.index = 0
         self.action = None
@@ -115,14 +129,22 @@ class GPS:
         left = self._encoder_position(self.left_encoder)
         right = self._encoder_position(self.right_encoder)
         if self.action != "turn":
-            centre_ticks = 0.5 * (left - self.previous_left_ticks +
-                                  right - self.previous_right_ticks)
+            left_delta = left - self.previous_left_ticks
+            right_delta = right - self.previous_right_ticks
+            centre_ticks = 0.5 * (left_delta + right_delta)
             distance = self.forward_sign * centre_ticks * self.metres_per_tick
-            midpoint = self.previous_heading_rad + 0.5 * self._wrap_pi(
-                heading - self.previous_heading_rad
-            )
+            heading_delta = self._wrap_pi(heading - self.previous_heading_rad)
+            midpoint = self.previous_heading_rad + 0.5 * heading_delta
             self.x_m += distance * math.cos(midpoint)
             self.y_m += self.map_y_sign * distance * math.sin(midpoint)
+            if self.action == "imu" and self.line_stop_radius_mm is not None:
+                self.line_travel_m += abs(distance)
+                self.line_imu_yaw_rad += heading_delta
+                wheel_delta = (self.forward_sign * (right_delta - left_delta) *
+                               self.metres_per_tick / self.DIAGNOSTIC_TRACK_M)
+                wheel_midpoint = self.line_start_heading_rad + self.line_wheel_yaw_rad + 0.5 * wheel_delta
+                self.line_wheel_y_m += self.map_y_sign * distance * math.sin(wheel_midpoint)
+                self.line_wheel_yaw_rad += wheel_delta
 
         # Consume encoder samples during turns so the next move starts fresh.
         self.previous_left_ticks = left
@@ -146,6 +168,26 @@ class GPS:
         args = dict(args)
         self.until_mm = args.pop("until_mm", None)
         self.line_fallback_speed = args.pop("line_loss_fallback_speed_rad_s", None)
+        self.line_stop_radius_mm = args.pop("settled_radius_mm", None)
+        if self.line_stop_radius_mm is not None:
+            if (name != "imu" or self.until_mm is None or
+                    not math.isfinite(self.line_stop_radius_mm) or self.line_stop_radius_mm <= 0):
+                raise ValueError("A settled IMU endpoint requires a positive GPS radius")
+            self.line_target_dx = self.until_mm[0] - self.x_m * 1000
+            self.line_target_dy = self.until_mm[1] - self.y_m * 1000
+            target_distance = math.sqrt(self.line_target_dx ** 2 + self.line_target_dy ** 2)
+            if target_distance > 0:
+                self.line_target_dx /= target_distance
+                self.line_target_dy /= target_distance
+            self.line_progress_mark_mm = target_distance
+            self.line_progress_ms = now
+            self.line_brake_ms = None
+            self.line_still_ms = None
+            self.line_travel_m = 0.0
+            self.line_imu_yaw_rad = 0.0
+            self.line_wheel_yaw_rad = 0.0
+            self.line_start_heading_rad = self.shared.heading_rad
+            self.line_wheel_y_m = self.y_m
         if name == "imu" and self.until_mm is not None:
             args["gps_handoff"] = True
         if not self.shared.request_task(name, self.index, args):
@@ -168,6 +210,9 @@ class GPS:
                 raise RuntimeError("%s failed to start (%s)" % (name, task.error))
             self.request_started = True
             self._record("start", name)
+
+        if self.line_stop_radius_mm is not None and (task.running or self.line_brake_ms is not None):
+            return self._settled_line_endpoint(task, now, elapsed)
 
         if task.running:
             if (self.until_mm is not None and self._near(self.until_mm) and
@@ -203,6 +248,57 @@ class GPS:
                                (name, task.error or getattr(task, "stop_reason", None)))
         self._record("complete", name)
         return True
+
+    def _settled_line_endpoint(self, task, now, elapsed):
+        dx = self.until_mm[0] - self.x_m * 1000
+        dy = self.until_mm[1] - self.y_m * 1000
+        error = math.sqrt(dx * dx + dy * dy)
+        radius = self.line_stop_radius_mm
+        if self.line_brake_ms is None:
+            if abs(self.line_imu_yaw_rad) > self.LINE_MAX_HEADING_SWEEP_RAD:
+                raise RuntimeError("Line follow looped away from its launch heading")
+            if elapsed >= self.timeout_ms:
+                raise RuntimeError("IMU line follow timed out")
+            remaining = dx * self.line_target_dx + dy * self.line_target_dy
+            passed = remaining <= 0.0
+            on_tape = getattr(task.line_task, "loss_started_ms", None) is None
+            if on_tape and (error <= 0.75 * radius or (passed and error <= radius)):
+                task.stop("gps_handoff", brake=True)
+                self.line_brake_ms = now
+            elif passed:
+                if error <= radius:
+                    raise RuntimeError("Tape not confirmed at the GPS endpoint")
+                raise RuntimeError("Passed line target %.1f mm away (limit %.1f mm)" % (error, radius))
+            else:
+                if self.line_progress_mark_mm - remaining >= self.LINE_PROGRESS_MM:
+                    self.line_progress_mark_mm = remaining
+                    self.line_progress_ms = now
+                elif ticks_diff(now, self.line_progress_ms) >= self.LINE_PROGRESS_TIMEOUT_MS:
+                    raise RuntimeError("IMU line follow made less than %.0f mm progress in %d s" %
+                                       (self.LINE_PROGRESS_MM, self.LINE_PROGRESS_TIMEOUT_MS // 1000))
+                if error < self.LINE_APPROACH_MM:
+                    speed = self.LINE_APPROACH_SPEED_RAD_S
+                    speed += (task.base_speed - speed) * error / self.LINE_APPROACH_MM
+                    task.limit_line_speed(speed)
+            return False
+
+        speed = max(abs(task.left_data.measured_speed_rad_s),
+                    abs(task.right_data.measured_speed_rad_s))
+        if speed > self.LINE_SETTLE_SPEED_RAD_S:
+            self.line_still_ms = None
+        elif (self.line_still_ms is None or
+              abs(self.x_m - self.line_still_x) + abs(self.y_m - self.line_still_y) > self.LINE_SETTLE_DRIFT_M):
+            self.line_still_ms = now
+            self.line_still_x, self.line_still_y = self.x_m, self.y_m
+        elif ticks_diff(now, self.line_still_ms) >= self.LINE_SETTLE_MS:
+            if error > radius:
+                raise RuntimeError("Settled line endpoint %.1f mm away (limit %.1f mm)" % (error, radius))
+            task.stop("gps_handoff")
+            self._record("complete", "imu")
+            return True
+        if ticks_diff(now, self.line_brake_ms) >= self.LINE_SETTLE_TIMEOUT_MS:
+            raise RuntimeError("Wheels did not settle at the line endpoint")
+        return False
 
     def _advance(self, now):
         self.index += 1

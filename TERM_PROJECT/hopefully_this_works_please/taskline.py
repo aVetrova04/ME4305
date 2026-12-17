@@ -15,6 +15,10 @@ class TaskLine:
 
     MAX_SAMPLES = 1500        # 20 ms task period gives about 30 seconds
     NO_LINE = 1000000.0      # sent as a blank field in the CSV output
+    EDGE_MM = 8.0
+    SEARCH_MS = 280
+    CENTER_LOSS_MS = 120
+    SEARCH_WHEEL_RAD_S = 1.35
 
     def __init__(self, sensor, left_data, right_data, config, shared=None,
                  imu=None, yaw_damping=0.0):
@@ -46,7 +50,7 @@ class TaskLine:
         self.capture_reason = ""
 
     def start(self, base_speed, kp_line, max_correction, capture=False,
-              claim=True):
+              claim=True, smooth_follow=False):
         base_speed, kp_line, max_correction = line_settings(
             base_speed, kp_line, max_correction
         )
@@ -73,6 +77,19 @@ class TaskLine:
         self.capture_ready = False
         self.capture_reason = ""
         self.start_ms = ticks_ms()
+        self.smooth_follow = smooth_follow
+        if smooth_follow:
+            self.filtered_centroid = None
+            self.filtered_yaw_rate = 0.0
+            self.previous_correction = 0.0
+            self.last_seen_centroid = None
+            self.loss_started_ms = None
+            self.reacquire_samples = 0
+            self.reacquisitions = 0
+            self.left_data.drive_in_request_direction = True
+            self.right_data.drive_in_request_direction = True
+            self.left_data.brake_at_zero = True
+            self.right_data.brake_at_zero = True
         self.running = True
 
     def stop(self, reason="operator"):
@@ -83,10 +100,83 @@ class TaskLine:
             self.shared.complete_task("line")
         self.left_data.velocity_setpoint = 0.0
         self.right_data.velocity_setpoint = 0.0
+        if getattr(self, "smooth_follow", False):
+            self.left_data.drive_in_request_direction = False
+            self.right_data.drive_in_request_direction = False
+            self.left_data.brake_at_zero = False
+            self.right_data.brake_at_zero = False
         if self.capture_active:
             self.capture_active = False
             self.capture_reason = reason
             self.capture_ready = True
+
+    def _smooth_requests(self, centroid):
+        # At the 20 ms steering period, reject brief changes without holding
+        # stale full steering through a bend.
+        if self.filtered_centroid is None:
+            self.filtered_centroid = centroid
+        else:
+            self.filtered_centroid += 0.4 * (centroid - self.filtered_centroid)
+        error = self.filtered_centroid
+        deadband = 0.9
+        error = max(0.0, error - deadband) + min(0.0, error + deadband)
+        yaw_rate = self.imu.yaw_rate_rad_s() if self.imu is not None else 0.0
+        if not isfinite(yaw_rate):
+            raise ValueError("Invalid IMU yaw rate during line follow")
+        self.filtered_yaw_rate += 0.35 * (yaw_rate - self.filtered_yaw_rate)
+        edge = min(1.0, max(0.0, (abs(centroid) - 3.0) / 7.0))
+        correction = -self.kp_line * error * (1.0 + 0.85 * edge)
+        correction -= self.yaw_damping * self.filtered_yaw_rate
+        # Slow on large tape offsets, retaining more relative steering authority.
+        speed = self.base_speed * (1.0 - 0.50 * edge)
+        limit = min(self.max_correction, (0.60 + 0.28 * edge) * speed)
+        correction = max(-limit, min(limit, correction))
+        change = max(-0.16, min(0.16, correction - self.previous_correction))
+        correction = max(-limit, min(limit, self.previous_correction + change))
+        self.previous_correction = correction
+        self.left_data.velocity_setpoint = -speed + correction
+        self.right_data.velocity_setpoint = -speed - correction
+
+    def _follow_sample(self, centroid):
+        now = ticks_ms()
+        valid = centroid is not None
+        if valid and self.loss_started_ms is None:
+            self.last_seen_centroid = centroid
+            self._smooth_requests(centroid)
+            return
+
+        if self.loss_started_ms is None:
+            self.loss_started_ms = now
+        last = self.last_seen_centroid
+        at_edge = last is not None and abs(last) >= self.EDGE_MM
+        timeout = self.SEARCH_MS if at_edge else self.CENTER_LOSS_MS
+        if ticks_diff(now, self.loss_started_ms) >= timeout:
+            self.error = "Tape not reacquired (last centroid %s mm, peak %s)" % (
+                last, getattr(self.sensor, "peak_weight", None))
+            self.stop("line_lost")
+            return
+        if valid:
+            self.reacquire_samples += 1
+            if self.reacquire_samples >= 2:
+                self.loss_started_ms = None
+                self.reacquisitions += 1
+                self.last_seen_centroid = centroid
+                self.filtered_centroid = centroid
+                self.previous_correction = 0.0
+                self._smooth_requests(centroid)
+                return
+        else:
+            self.reacquire_samples = 0
+        # Arc toward the last known edge. Brake while confirming a new reading
+        # or when the last reading gave no clear direction for a search.
+        left = right = 0.0
+        if at_edge and not valid:
+            if last * self.kp_line < 0:
+                right = -self.SEARCH_WHEEL_RAD_S
+            else:
+                left = -self.SEARCH_WHEEL_RAD_S
+        self.left_data.velocity_setpoint = left
+        self.right_data.velocity_setpoint = right
 
     def taskline_gen_fcn(self):
         while True:
@@ -119,7 +209,9 @@ class TaskLine:
                             self.centroid_log[index] = centroid
                         self.capture_count = index + 1
 
-                    if centroid is None:
+                    if self.smooth_follow:
+                        self._follow_sample(centroid)
+                    elif centroid is None:
                         self.error = "Line centroid undefined"
                         self.stop("line_lost")
                     else:
