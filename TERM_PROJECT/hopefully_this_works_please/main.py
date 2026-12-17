@@ -1,7 +1,7 @@
 """Run the Romi's GPS integration test after a Nucleo USER B1 press."""
 
 from pyb import Pin, Timer, I2C, Switch, LED, delay
-from time import ticks_add, ticks_diff, ticks_ms
+from time import ticks_add, ticks_diff, ticks_ms, ticks_us
 import gc
 
 
@@ -46,7 +46,9 @@ IMU_LINE_RADIUS_MM = 10
 IMU_LINE_TIMEOUT_MS = 55_000
 IMU_LINE_MOTOR_KP = 2.0
 IMU_LINE_MOTOR_KI = 0.018
+IMU_LINE_CRUISE_RAD_S = 8
 IMU_LINE_WHEEL_SLEW_RAD_S2 = 6.0
+IMU_LINE_GPS_PERIOD_MS = 40
 IMU_LINE_HEADING_RAD = 3.141592653589793  # Launch facing decreasing map X.
 START_X, START_Y = MAP_ORIGIN_MM
 TRAVEL_TARGET_MM = (START_X + 80, START_Y)
@@ -64,7 +66,7 @@ GPS_TEST_ROUTES = {
     ),
     "imu_line": (
         IMU_LINE_START_MM + ("imu", dict(
-            LINE_SETTINGS, base_speed=1.75, kp_line=-0.065,
+            LINE_SETTINGS, base_speed=IMU_LINE_CRUISE_RAD_S, kp_line=-0.065,
             follow_only=True, until_mm=IMU_LINE_TARGET_MM,
             settled_radius_mm=IMU_LINE_RADIUS_MM,
         )),
@@ -320,14 +322,20 @@ def main():
 
     from taskmotor import MotorData, TaskMotor, MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
     _boot_heap("motor task loaded")
-    from observer import Observer, OBSERVER_PERIOD_MS
+    imu_line = GPS_TEST == "imu_line"
+    if not imu_line:
+        from observer import Observer, OBSERVER_PERIOD_MS
+
+        if MOTOR_PERIOD_MS != OBSERVER_PERIOD_MS:
+            raise ValueError("Motor task period and observer design must match")
     from share import SharedData
     _boot_heap("drivers loaded")
 
-    if MOTOR_PERIOD_MS != OBSERVER_PERIOD_MS:
-        raise ValueError("Motor task period and observer design must match")
-    imu_line = GPS_TEST == "imu_line"
     left_motor, right_motor, left_encoder, right_encoder = _motor_hardware()
+    left_observer = right_observer = None
+    if not imu_line:
+        left_observer = Observer(left_encoder, TICKS_PER_WHEEL_REVOLUTION)
+        right_observer = Observer(right_encoder, TICKS_PER_WHEEL_REVOLUTION)
     left_data = MotorData(allocate_capture=False)
     right_data = MotorData(allocate_capture=False)
     for data in (left_data, right_data):
@@ -339,11 +347,11 @@ def main():
         data.v_max = MOTOR_LIMIT_V
     left_motor_task = TaskMotor(
         left_motor, left_encoder, left_data, None,
-        Observer(left_encoder, TICKS_PER_WHEEL_REVOLUTION),
+        left_observer,
     )
     right_motor_task = TaskMotor(
         right_motor, right_encoder, right_data, None,
-        Observer(right_encoder, TICKS_PER_WHEEL_REVOLUTION),
+        right_observer,
     )
 
     shared = SharedData()
@@ -354,11 +362,14 @@ def main():
               origin_mm=IMU_LINE_START_MM if imu_line else MAP_ORIGIN_MM,
               initial_heading_rad=IMU_LINE_HEADING_RAD if imu_line else 0.0,
               timeout_ms=IMU_LINE_TIMEOUT_MS if imu_line else 25_000,
+              sample_line_yaw=imu_line,
               recover_on_bumper=GPS_TEST == "wall")
     behaviors = {}
     straight = None
     turn = None
+    line = None
     turn_results = []
+    job_max_us = [0] * 6 if imu_line else None
 
     wall = _make_wall(shared)
     wall_led = LED(1) if GPS_TEST == "wall" else None
@@ -369,7 +380,7 @@ def main():
         [MOTOR_PERIOD_MS, 0, left_steps],
         [MOTOR_PERIOD_MS, 0, right_steps],
         [WALL_TASK_PERIOD_MS, 0, wall.taskwall_gen_fcn()],
-        [GPS_PERIOD_MS, 0, gps.taskgps_gen_fcn()],
+        [IMU_LINE_GPS_PERIOD_MS if imu_line else GPS_PERIOD_MS, 0, gps.taskgps_gen_fcn()],
     ]
     try:
         if GPS_TEST in ("straight", "wall"):
@@ -384,7 +395,8 @@ def main():
         if GPS_TEST in ("line", "lane", "imu_line"):
             sensor, calibration = _make_line_sensor(robust=imu_line)
             line = TaskLine(sensor, left_data, right_data, calibration, shared,
-                            imu=imu, yaw_damping=0.24 if imu_line else LINE_YAW_DAMPING)
+                            imu=gps if imu_line else imu,
+                            yaw_damping=0.20 if imu_line else LINE_YAW_DAMPING)
             # TaskIMU starts this same line task while following either tape.
             jobs.append([STEERING_PERIOD_MS, 0, line.taskline_gen_fcn()])
             if GPS_TEST == "line":
@@ -408,6 +420,8 @@ def main():
             print("Line wheel PI Kp %.2f Ki %.3f, time limit %d s" %
                   (IMU_LINE_MOTOR_KP, IMU_LINE_MOTOR_KI, IMU_LINE_TIMEOUT_MS // 1000))
             print("Line wheel setpoint slew %.1f rad/s^2" % IMU_LINE_WHEEL_SLEW_RAD_S2)
+            print("Line cruise %.2f rad/s, elapsed-time filtered encoder feedback" %
+                  IMU_LINE_CRUISE_RAD_S)
         if wall_led is not None:
             print("When the green LED lights, press and release the PC12 bumper.")
         wait_for_b1(Switch())
@@ -424,13 +438,27 @@ def main():
         now = ticks_ms()
         for job in jobs:
             job[1] = now
+        if imu_line:
+            # Avoid making every periodic job due on the same motor tick.
+            for index, offset in enumerate((0, 0, 8, 2, 5, 5)):
+                jobs[index][1] = ticks_add(now, offset)
         while gps.running:
-            for job in jobs:
+            ran_navigation = False
+            for index, job in enumerate(jobs):
                 period, due, task = job
                 now = ticks_ms()
                 if ticks_diff(now, due) >= 0:
                     next_due = ticks_add(due, period)
                     job[1] = next_due if ticks_diff(next_due, now) > 0 else ticks_add(now, period)
+                    if imu_line and index >= 2:
+                        started_us = ticks_us()
+                        next(task)
+                        duration_us = ticks_diff(ticks_us(), started_us)
+                        job_max_us[index] = max(job_max_us[index], duration_us)
+                        # Recheck both motor deadlines before running another
+                        # sensor task that might block.
+                        ran_navigation = True
+                        break
                     next(task)
                     if not gps.running:
                         break
@@ -442,7 +470,8 @@ def main():
                     wall_led.on()
                 else:
                     wall_led.off()
-            delay(1)
+            if not ran_navigation:
+                delay(1)
     except KeyboardInterrupt:
         print("GPS test interrupted")
     finally:
@@ -465,13 +494,18 @@ def main():
         dy = y * 1000 - IMU_LINE_TARGET_MM[1]
         print("Line GPS endpoint (%.1f, %.1f) mm, error %.1f mm (limit %d mm)" %
               (x * 1000, y * 1000, sqrt(dx * dx + dy * dy), IMU_LINE_RADIUS_MM))
-        print("Line reacquisitions", getattr(line, "reacquisitions", 0))
-        print("Line driving time %.1f s" % (line.elapsed_ms / 1000))
-        print("Line last QTR centroid mm", line.centroid_mm,
-              "peak", getattr(line.sensor, "peak_weight", None))
+        if line is not None:
+            print("Line reacquisitions", getattr(line, "reacquisitions", 0))
+            print("Line driving time %.1f s" % (line.elapsed_ms / 1000))
+            print("Line last QTR centroid mm", line.centroid_mm,
+                  "peak", getattr(line.sensor, "peak_weight", None))
         print("Motor loop worst gap L/R %.1f / %.1f ms, gaps >=15 ms %d / %d" %
               (left_motor_task.max_gap_us / 1000, right_motor_task.max_gap_us / 1000,
                left_motor_task.gaps_at_least_15ms, right_motor_task.gaps_at_least_15ms))
+        print("Task worst runtime ms motor L/R %.1f / %.1f, bumper/GPS/QTR/IMU %.1f / %.1f / %.1f / %.1f" %
+              (left_motor_task.max_exec_us / 1000, right_motor_task.max_exec_us / 1000,
+               job_max_us[2] / 1000, job_max_us[3] / 1000,
+               job_max_us[4] / 1000, job_max_us[5] / 1000))
         if hasattr(gps, "line_travel_m"):
             print("Line travel %.1f mm, yaw IMU %+.1f deg, wheels %+.1f deg (140 mm track)" %
                   (gps.line_travel_m * 1000, degrees(gps.line_imu_yaw_rad),

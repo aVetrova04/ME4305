@@ -265,10 +265,8 @@ class TaskIMU:
 
                     elif self.state == self.FOLLOW_TARGET:
                         # Allow two bad channels; stop on the first match.
-                        if self._bar_seen():
-                            self.bar_count += 1
-                        else:
-                            self.bar_count = 0
+                        if not self.gps_handoff and not self.stop_on_acquire:
+                            self.bar_count = self.bar_count + 1 if self._bar_seen() else 0
                         if not self.line_task.running:
                             self.error = self.line_task.error
                             self.stop("target_line_lost")

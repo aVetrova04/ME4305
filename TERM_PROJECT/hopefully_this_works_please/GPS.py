@@ -24,13 +24,15 @@ class GPS:
     WALL_BACKUP_MM = 100
     WALL_BACKUP_ERROR_MM = 5
     WALL_TURN_DEG = 90  # Internal CCW-positive convention. Operator display: -90 CW-positive.
-    LINE_APPROACH_MM = 120.0
+    LINE_APPROACH_MM = 180.0
     LINE_APPROACH_SPEED_RAD_S = 1.1
     LINE_SETTLE_SPEED_RAD_S = 0.45
     LINE_SETTLE_DRIFT_M = 0.0005
     LINE_SETTLE_MS = 180
     LINE_SETTLE_TIMEOUT_MS = 1200
     LINE_MAX_HEADING_SWEEP_RAD = math.radians(210.0)
+    LINE_HEADING_CHANGE_RAD = math.radians(0.5)
+    LINE_WHEEL_TURN_WITHOUT_HEADING_RAD = math.radians(15.0)
     LINE_PROGRESS_MM = 12.0
     LINE_PROGRESS_TIMEOUT_MS = 5000
     DIAGNOSTIC_TRACK_M = 0.140
@@ -40,7 +42,8 @@ class GPS:
                  ticks_per_wheel_revolution=1440,
                  forward_sign=DEFAULT_FORWARD_SIGN, origin_mm=MAP_ORIGIN_MM,
                  map_y_sign=1, gate_radius_mm=15, timeout_ms=25_000,
-                 recover_on_bumper=True, initial_heading_rad=0.0):
+                 recover_on_bumper=True, initial_heading_rad=0.0,
+                 sample_line_yaw=False):
         if wheel_radius_m <= 0 or ticks_per_wheel_revolution <= 0:
             raise ValueError("Wheel radius and ticks per revolution must be positive")
         if forward_sign not in (-1, 1) or map_y_sign not in (-1, 1):
@@ -49,6 +52,9 @@ class GPS:
             raise ValueError("GPS gate radius and timeout must be positive")
 
         self.imu = imu
+        self.sample_line_yaw = sample_line_yaw
+        self._heading_and_yaw = getattr(imu, "heading_and_yaw_rate_rad", None)
+        self._cached_yaw_rate_rad_s = 0.0
         self.left_encoder = left_encoder
         self.right_encoder = right_encoder
         self.shared = shared
@@ -93,10 +99,23 @@ class GPS:
         return getter() if getter is not None else encoder.get_position()
 
     def _read_heading(self):
-        heading = float(self.imu.heading_rad())
+        if self.sample_line_yaw:
+            if self._heading_and_yaw is None:
+                heading, yaw = self.imu.heading_rad(), self.imu.yaw_rate_rad_s()
+            else:
+                heading, yaw = self._heading_and_yaw()
+            if not math.isfinite(yaw):
+                raise ValueError("Invalid IMU yaw rate")
+            self._cached_yaw_rate_rad_s = yaw
+        else:
+            heading = float(self.imu.heading_rad())
         if not math.isfinite(heading):
             raise ValueError("Invalid IMU heading")
         return heading
+
+    def yaw_rate_rad_s(self):
+        """Reuse the IMU sample taken during the last position update."""
+        return self._cached_yaw_rate_rad_s
 
     def start(self, tasks):
         if self.running:
@@ -145,6 +164,9 @@ class GPS:
                 wheel_midpoint = self.line_start_heading_rad + self.line_wheel_yaw_rad + 0.5 * wheel_delta
                 self.line_wheel_y_m += self.map_y_sign * distance * math.sin(wheel_midpoint)
                 self.line_wheel_yaw_rad += wheel_delta
+                if abs(self.line_imu_yaw_rad - self.line_heading_reference) >= self.LINE_HEADING_CHANGE_RAD:
+                    self.line_heading_reference = self.line_imu_yaw_rad
+                    self.line_wheel_heading_reference = self.line_wheel_yaw_rad
 
         # Consume encoder samples during turns so the next move starts fresh.
         self.previous_left_ticks = left
@@ -186,6 +208,8 @@ class GPS:
             self.line_travel_m = 0.0
             self.line_imu_yaw_rad = 0.0
             self.line_wheel_yaw_rad = 0.0
+            self.line_heading_reference = 0.0
+            self.line_wheel_heading_reference = 0.0
             self.line_start_heading_rad = self.shared.heading_rad
             self.line_wheel_y_m = self.y_m
         if name == "imu" and self.until_mm is not None:
@@ -254,6 +278,8 @@ class GPS:
         dy = self.until_mm[1] - self.y_m * 1000
         error = math.sqrt(dx * dx + dy * dy)
         radius = self.line_stop_radius_mm
+        if abs(self.line_wheel_yaw_rad - self.line_wheel_heading_reference) >= self.LINE_WHEEL_TURN_WITHOUT_HEADING_RAD:
+            raise RuntimeError("IMU heading stayed flat while the wheel encoders indicated a turn")
         if self.line_brake_ms is None:
             if abs(self.line_imu_yaw_rad) > self.LINE_MAX_HEADING_SWEEP_RAD:
                 raise RuntimeError("Line follow looped away from its launch heading")

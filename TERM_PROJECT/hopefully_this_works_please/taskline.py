@@ -16,9 +16,10 @@ class TaskLine:
     MAX_SAMPLES = 1500        # 20 ms task period gives about 30 seconds
     NO_LINE = 1000000.0      # sent as a blank field in the CSV output
     EDGE_MM = 8.0
-    SEARCH_MS = 280
+    SEARCH_MS = 420
     CENTER_LOSS_MS = 120
     SEARCH_WHEEL_RAD_S = 1.35
+    TIGHT_BEND_SPEED_RAD_S = 1.0
 
     def __init__(self, sensor, left_data, right_data, config, shared=None,
                  imu=None, yaw_damping=0.0):
@@ -86,6 +87,8 @@ class TaskLine:
             self.loss_started_ms = None
             self.reacquire_samples = 0
             self.reacquisitions = 0
+            self.edge_demand = 0.0
+            self.normal_slew = getattr(self.left_data, "velocity_slew_rad_s2", 0.0)
             self.left_data.drive_in_request_direction = True
             self.right_data.drive_in_request_direction = True
             self.left_data.brake_at_zero = True
@@ -105,6 +108,9 @@ class TaskLine:
             self.right_data.drive_in_request_direction = False
             self.left_data.brake_at_zero = False
             self.right_data.brake_at_zero = False
+            if self.normal_slew:
+                self.left_data.velocity_slew_rad_s2 = self.normal_slew
+                self.right_data.velocity_slew_rad_s2 = self.normal_slew
         if self.capture_active:
             self.capture_active = False
             self.capture_reason = reason
@@ -115,8 +121,10 @@ class TaskLine:
         # stale full steering through a bend.
         if self.filtered_centroid is None:
             self.filtered_centroid = centroid
+            centroid_change = 0.0
         else:
-            self.filtered_centroid += 0.4 * (centroid - self.filtered_centroid)
+            centroid_change = 0.4 * (centroid - self.filtered_centroid)
+            self.filtered_centroid += centroid_change
         error = self.filtered_centroid
         deadband = 0.9
         error = max(0.0, error - deadband) + min(0.0, error + deadband)
@@ -124,11 +132,18 @@ class TaskLine:
         if not isfinite(yaw_rate):
             raise ValueError("Invalid IMU yaw rate during line follow")
         self.filtered_yaw_rate += 0.35 * (yaw_rate - self.filtered_yaw_rate)
-        edge = min(1.0, max(0.0, (abs(centroid) - 3.0) / 7.0))
-        correction = -self.kp_line * error * (1.0 + 0.85 * edge)
-        correction -= self.yaw_damping * self.filtered_yaw_rate
+        projected_offset = self.filtered_centroid + 2.0 * centroid_change
+        offset_edge = (max(abs(centroid), abs(projected_offset)) - 1.5) / 5.0
+        yaw_edge = (abs(self.filtered_yaw_rate) - 0.15) / 0.40
+        edge = min(1.0, max(0.0, offset_edge, yaw_edge))
+        # Enter bend speed promptly and return to cruise gradually.
+        self.edge_demand += (0.65 if edge > self.edge_demand else 0.25) * (edge - self.edge_demand)
         # Slow on large tape offsets, retaining more relative steering authority.
-        speed = self.base_speed * (1.0 - 0.50 * edge)
+        tight_bend_speed = min(0.55 * self.base_speed, self.TIGHT_BEND_SPEED_RAD_S)
+        speed = self.base_speed - (self.base_speed - tight_bend_speed) * self.edge_demand
+        correction = -self.kp_line * error * (1.0 + 0.85 * edge) * max(1.0, speed / 2.2)
+        correction -= self.yaw_damping * self.filtered_yaw_rate
+        self._set_curve_slew(max(edge, self.edge_demand))
         limit = min(self.max_correction, (0.60 + 0.28 * edge) * speed)
         correction = max(-limit, min(limit, correction))
         change = max(-0.16, min(0.16, correction - self.previous_correction))
@@ -136,6 +151,12 @@ class TaskLine:
         self.previous_correction = correction
         self.left_data.velocity_setpoint = -speed + correction
         self.right_data.velocity_setpoint = -speed - correction
+
+    def _set_curve_slew(self, edge):
+        if self.normal_slew:
+            rate = self.normal_slew * (1.0 + 1.5 * edge)
+            self.left_data.velocity_slew_rad_s2 = rate
+            self.right_data.velocity_slew_rad_s2 = rate
 
     def _follow_sample(self, centroid):
         now = ticks_ms()
@@ -171,6 +192,7 @@ class TaskLine:
         # or when the last reading gave no clear direction for a search.
         left = right = 0.0
         if at_edge and not valid:
+            self._set_curve_slew(1.0)
             if last * self.kp_line < 0:
                 right = -self.SEARCH_WHEEL_RAD_S
             else:

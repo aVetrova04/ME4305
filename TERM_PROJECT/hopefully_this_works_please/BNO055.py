@@ -149,6 +149,12 @@ class BNO055:
     def heading_rad(self):
         return self.heading_deg() * self.DEG_TO_RAD
 
+    def heading_and_yaw_rate_rad(self):
+        """Read adjacent gyro Z and Euler heading registers in one transaction."""
+        gyro, heading = self._read_reg((self.GYR_DATA_Z[0], b"<hh"))
+        scale = self.DEG_TO_RAD / self.COUNTS_PER_DEGREE
+        return self.heading_sign * heading * scale, self.yaw_rate_sign * gyro * scale
+
     def yaw_rate_deg_s(self):
         """Mapped Z-axis gyro rate in degrees/second."""
         raw = self.read_i16(self.GYR_DATA_Z[0])
