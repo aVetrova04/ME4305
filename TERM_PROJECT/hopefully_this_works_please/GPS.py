@@ -40,7 +40,8 @@ CAGE_TEST_WAYPOINTS = (
 CP2_TEST_WAYPOINTS = (
     ("imu", {"lane_change": True, "depart_at_mm": LANE_DEPARTURE_MM,
              "reacquire_at_y_mm": LANE_REACQUIRE_Y_MM, "via_mm": (CP1,),
-             "until_mm": CP2, "stop_on_pass": True, "cp2_lateral_limit_mm": 100}),
+             "until_mm": CP2, "stop_on_pass": True, "cp2_lateral_limit_mm": 100,
+             "hold_launch_heading_until_x_mm": CP1[0]}),
 )
 LAUNCH_TO_CAGE_WAYPOINTS = CP2_TEST_WAYPOINTS + CAGE_TEST_WAYPOINTS
 TRACK_WAYPOINTS = LAUNCH_TO_CAGE_WAYPOINTS + (
@@ -54,16 +55,6 @@ TRACK_WAYPOINTS = LAUNCH_TO_CAGE_WAYPOINTS + (
     ("straight", {"target_map_mm": CP3}),
     ("turn", {"toward_mm": CP4A, "angle_tolerance_deg": 1.0}),
     ("straight", {"target_map_mm": CP4A, "allowable_error_mm": 75}),
-    ("imu", {"via_mm": (CP4B, CP4C, CP4D), "until_mm": CP4A,
-             "cp4_entry_anchor": True}),
-    ("turn", {"toward_mm": CP5, "angle_tolerance_deg": 1.5}),
-    ("straight", {"target_map_mm": CP5}),
-    ("imu", {"until_mm": CP6, "radius_mm": 10, "stop_on_pass": True,
-             "centroid_deadband_mm": 2.0, "cruise_rad_s": 4.0}),
-    ("turn", {"toward_mm": CP7, "angle_tolerance_deg": 1.0}),
-    ("straight", {"target_map_mm": CP7}),
-    ("turn", {"toward_mm": CP8, "angle_tolerance_deg": 1.0}),
-    ("straight", {"target_map_mm": CP8}),
 )
 
 
@@ -245,6 +236,8 @@ class GPS:
                 request["depart_at_mm"] = args["depart_at_mm"]
             if "reacquire_at_y_mm" in args:
                 request["reacquire_at_y_mm"] = args["reacquire_at_y_mm"]
+            if "hold_launch_heading_until_x_mm" in args:
+                request["hold_launch_heading_until_x_mm"] = args["hold_launch_heading_until_x_mm"]
             for option in ("centroid_deadband_mm", "cruise_rad_s"):
                 if option in args:
                     request[option] = args[option]
@@ -256,6 +249,9 @@ class GPS:
                 if "toward_mm" in args:
                     x, y = args["toward_mm"]
                     goal = atan2(y - self.y_m * 1000, x - self.x_m * 1000)
+                elif "away_from_mm" in args:
+                    x, y = args["away_from_mm"]
+                    goal = atan2(self.y_m * 1000 - y, self.x_m * 1000 - x)
                 else:
                     goal = radians(args["heading_deg"])
                 angle = degrees(self._wrap_pi(goal - self.shared.heading_rad))
