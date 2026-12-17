@@ -16,8 +16,6 @@ Bo = (
     (0.0006463068554380658, 0.5340667761575997),
     (0.0, 8.342993098117972),
 )
-Co = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-Do = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
 
 
 class Observer:
@@ -83,56 +81,21 @@ class Observer:
             self.state[index] = self.next_state[index]
 
 
-def week1_numeric_check(Ao, Bo, Co, Do):
-    """Return the current output and next state for the lab's fixed check."""
-
-    from ulab import numpy as np
-
-    # State order: velocity (rad/s), displacement (rad), disturbance (rad/s^2).
-    state = np.array([[1.0], [0.2], [-0.5]])
-    # Input order: limited voltage (V), measured displacement (rad).
-    inputs = np.array([[2.0], [0.21]])
-
-    current_output = np.dot(Co, state) + np.dot(Do, inputs)
-    next_state = np.dot(Ao, state) + np.dot(Bo, inputs)
-
-    return current_output, next_state
-
-
 def verify_design(ticks_per_wheel_rev):
-    """Check the selected matrices and runtime arithmetic before enabling trials."""
+    """Run one reference sample through the scheduled observer math."""
+    initial = (1.0, 0.2, -0.5)
+    expected = (1.2721924517745482, 0.21638478801573713,
+                -0.4165700690188203)
 
-    from ulab import numpy as np
-
-    def matrix(rows):
-        return np.array([list(row) for row in rows])
-
-    # Reference output for the 10 ms design.
-    expected_output = (1.0, 0.2, -0.5)
-    expected_next = (1.2721924517745482, 0.21638478801573713,
-                     -0.4165700690188203)
-    tolerance = 0.00001
-
-    output, next_state = week1_numeric_check(
-        matrix(Ao), matrix(Bo), matrix(Co), matrix(Do)
-    )
-
-    # Reproduce the same nonzero check using the scheduled update method.
     check = Observer(None, ticks_per_wheel_rev)
     for index in range(3):
-        check.state[index] = expected_output[index]
-    current_velocity = check.get_velocity_rad_s()
-    check.update(2.0, 0.21)
-
-    for index in range(3):
-        if not abs(output[index, 0] - expected_output[index]) <= tolerance:
-            raise ValueError("Observer current output failed the 10 ms check")
-        if (not abs(next_state[index, 0] - expected_next[index]) <= tolerance or
-                not abs(check.state[index] - expected_next[index]) <= tolerance):
-            raise ValueError("Observer next state failed the 10 ms check")
-    if not abs(current_velocity - expected_output[0]) <= tolerance:
+        check.state[index] = initial[index]
+    if not abs(check.get_velocity_rad_s() - initial[0]) <= 0.00001:
         raise ValueError("Observer velocity output failed the 10 ms check")
 
+    check.update(2.0, 0.21)
+    for index in range(3):
+        if not abs(check.state[index] - expected[index]) <= 0.00001:
+            raise ValueError("Observer next state failed the 10 ms check")
+
     print("# LAB09 NUMERIC PASS Ts_ms=10")
-    print("# LAB09 NUMERIC current", [output[i, 0] for i in range(3)])
-    print("# LAB09 NUMERIC next", [next_state[i, 0] for i in range(3)])

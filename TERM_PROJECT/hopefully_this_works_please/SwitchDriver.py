@@ -10,18 +10,17 @@ class SwitchDriver:
 
         self._pins = {switch.pin(): switch for switch in switches}
 
-        self._callbacks = {
-            switch.pin(): ExtInt(
-                switch,
-                ExtInt.IRQ_RISING_FALLING,
-                Pin.PULL_UP,
-                self._callback,
-            )
-            for switch in switches
-        }
-
         # Current and previous 16-bit masks enforce a two-pass debounce.
         self._db_mask = array("H", [0x0000, 0x0000])
+        self._callbacks = {}
+        irq_state = disable_irq()
+        try:
+            for switch in switches:
+                self._callbacks[switch.pin()] = ExtInt(
+                    switch, ExtInt.IRQ_RISING_FALLING, Pin.PULL_UP, self._callback
+                )
+        finally:
+            enable_irq(irq_state)
 
     def _callback(self, ISR_src):
         self._db_mask[0] |= 1 << ISR_src

@@ -11,27 +11,42 @@ def line_settings(base_speed, kp_line, max_correction):
 
 
 class TaskLine:
-    """Centroid steering with optional IMU yaw damping and data capture."""
+    """Tape steering with optional rate damping and data capture."""
 
     MAX_SAMPLES = 1500        # 20 ms task period gives about 30 seconds
     NO_LINE = 1000000.0      # sent as a blank field in the CSV output
+    CENTROID_ALPHA = .45     # Light filter at the 20 ms line period.
+    CENTER_BAND_MM = .5
+    TURN_IN_MM = 4.0
+    EXTRA_TURN_GAIN = 1.15       # Extra slope, relative to the selected Kp.
+    RATE_ALPHA = .45
+    D_TRIM_LIMIT = .85           # rad/s per wheel, independent of the P limit.
+    CRUISE_BLEND = .25           # Smooth changes in common speed at 20 ms.
+    LOSS_CRAWL_RAD_S = 4.0
+    LOSS_HOLD_MS = 30           # Ignore one missing sample at the 20 ms period.
+    TARGET_INNER_MIN_RAD_S = 1.5
+    TARGET_TRIM_STEP = .55      # Per 20 ms line update.
 
-    def __init__(self, sensor, left_data, right_data, config, shared=None,
-                 imu=None, yaw_damping=0.0):
+    def __init__(self, sensor, left_data, right_data, config, shared=None):
         self.sensor = sensor
         self.left_data = left_data
         self.right_data = right_data
         self.config = config
         self.shared = shared
-        self.imu = imu
-        self.yaw_damping = yaw_damping
         self.go = False
 
         self.running = False
         self.base_speed = 0.0
         self.kp_line = 0.0
+        self.kd_line = 0.0       # Gain on tape offset rate, measured in mm/s.
         self.max_correction = 0.0
         self.centroid_mm = None
+        self.filtered_mm = None
+        self.filtered_rate = 0.0
+        self.cruise_rad_s = None
+        self.target_trim = None
+        self.last_steer_ms = 0
+        self.loss_grace_ms = 0
         self.elapsed_ms = 0
         self.start_ms = 0
         self.error = None
@@ -45,7 +60,7 @@ class TaskLine:
         self.capture_reason = ""
 
     def start(self, base_speed, kp_line, max_correction, capture=False,
-              claim=True):
+              claim=True, loss_grace_ms=0):
         base_speed, kp_line, max_correction = line_settings(
             base_speed, kp_line, max_correction
         )
@@ -65,6 +80,12 @@ class TaskLine:
         self.max_correction = max_correction
         self.error = None
         self.centroid_mm = None
+        self.filtered_mm = None
+        self.filtered_rate = 0.0
+        self.cruise_rad_s = None
+        self.target_trim = None
+        self.last_steer_ms = 0
+        self.loss_grace_ms = loss_grace_ms
         self.elapsed_ms = 0
         self.capture_count = 0
         self.capture_active = capture
@@ -73,9 +94,20 @@ class TaskLine:
         self.start_ms = ticks_ms()
         self.running = True
 
+    def join_target(self, centroid):
+        """Start the tape controller from the IMU task's last wheel requests."""
+        left = self.left_data.velocity_setpoint
+        right = self.right_data.velocity_setpoint
+        self.cruise_rad_s = max(0.0, -(left + right) / 2)
+        self.target_trim = (left - right) / 2
+        self.centroid_mm = self.filtered_mm = centroid
+
     def stop(self, reason="operator"):
         self.running = False
         self.go = False
+        self.filtered_mm = None
+        self.filtered_rate = 0.0
+        self.cruise_rad_s = None
         if self.shared is not None:
             self.shared.complete_task("line")
         self.left_data.velocity_setpoint = 0.0
@@ -84,6 +116,60 @@ class TaskLine:
             self.capture_active = False
             self.capture_reason = reason
             self.capture_ready = True
+
+    def _steer(self, centroid):
+        filtered = self.filtered_mm
+        if filtered is None:
+            filtered = centroid
+        else:
+            step = self.CENTROID_ALPHA * (centroid - filtered)
+            filtered += step
+            dt_ms = self.elapsed_ms - self.last_steer_ms
+            if self.kd_line and 0 < dt_ms <= 80:
+                rate = 1000.0 * step / dt_ms
+                self.filtered_rate += self.RATE_ALPHA * (rate - self.filtered_rate)
+            else:
+                self.filtered_rate = 0.0
+        self.filtered_mm = filtered
+        self.last_steer_ms = self.elapsed_ms
+
+        offset = abs(filtered)
+        bend = max(0.0, offset - self.TURN_IN_MM) if self.kp_line else 0.0
+        # Keep cruise on small errors. Recover a larger offset with more trim
+        # and less forward speed, which also preserves authority on tight arcs.
+        target_speed = self.base_speed * max(.55, 1.0 - .10 * bend)
+        speed = self.cruise_rad_s
+        if speed is None:
+            speed = target_speed
+        else:
+            speed += self.CRUISE_BLEND * (target_speed - speed)
+        trim = abs(self.kp_line) * (max(0.0, offset - self.CENTER_BAND_MM)
+                                    + self.EXTRA_TURN_GAIN * bend)
+        if filtered < 0:
+            trim = -trim
+        # Ease off when the tape is returning to center. Never let a noisy
+        # rate sample add to the P trim or command an opposite turn.
+        if self.kp_line and self.kd_line:
+            damping = self.kd_line * self.filtered_rate
+            if trim * damping < 0:
+                limit = min(self.D_TRIM_LIMIT, abs(trim))
+                trim += min(limit, max(-limit, damping))
+        cap = min(self.max_correction, speed)
+        trim = min(cap, max(-cap, trim))
+        if self.kp_line < 0:
+            trim = -trim
+        if self.target_trim is not None:
+            step = self.TARGET_TRIM_STEP
+            trim = self.target_trim + max(-step, min(step, trim - self.target_trim))
+            cap = min(cap, max(0.0, speed - self.TARGET_INNER_MIN_RAD_S))
+            trim = max(-cap, min(cap, trim))
+            self.target_trim = trim
+        self.cruise_rad_s = speed
+
+        # Tape left is positive. Forward requests are negative, so adding
+        # positive trim slows the left wheel and speeds up the right wheel.
+        self.left_data.velocity_setpoint = -speed + trim
+        self.right_data.velocity_setpoint = -speed - trim
 
     def taskline_gen_fcn(self):
         while True:
@@ -117,23 +203,26 @@ class TaskLine:
                         self.capture_count = index + 1
 
                     if centroid is None:
-                        self.error = "Line centroid undefined"
-                        self.stop("line_lost")
+                        if self.elapsed_ms - self.last_steer_ms >= self.loss_grace_ms:
+                            self.error = "Line centroid undefined"
+                            self.stop("line_lost")
+                        elif self.elapsed_ms - self.last_steer_ms > self.LOSS_HOLD_MS:
+                            # Hold the last steering split briefly at crawl
+                            # speed. A sustained loss still stops both wheels.
+                            left = self.left_data.velocity_setpoint
+                            right = self.right_data.velocity_setpoint
+                            peak = max(abs(left), abs(right))
+                            if peak > self.LOSS_CRAWL_RAD_S:
+                                scale = self.LOSS_CRAWL_RAD_S / peak
+                                self.left_data.velocity_setpoint = left * scale
+                                self.right_data.velocity_setpoint = right * scale
+                            left = self.left_data.velocity_setpoint
+                            right = self.right_data.velocity_setpoint
+                            self.cruise_rad_s = -(left + right) / 2
+                            if self.target_trim is not None:
+                                self.target_trim = (left - right) / 2
                     else:
-                        correction = -self.kp_line * centroid
-                        if self.imu is not None and self.yaw_damping:
-                            yaw_rate = self.imu.yaw_rate_rad_s()
-                            if not isfinite(yaw_rate):
-                                raise ValueError("Invalid IMU yaw rate during line follow")
-                            correction -= self.yaw_damping * yaw_rate
-                        correction = max(-self.max_correction,
-                                         min(self.max_correction, correction))
-
-                        # Negative wheel speed is forward.
-                        left_request = -self.base_speed + correction
-                        right_request = -self.base_speed - correction
-                        self.left_data.velocity_setpoint = min(0.0, left_request)
-                        self.right_data.velocity_setpoint = min(0.0, right_request)
+                        self._steer(centroid)
 
                         if self.capture_active and self.capture_count >= self.MAX_SAMPLES:
                             self.stop("complete")

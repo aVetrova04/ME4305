@@ -7,7 +7,7 @@ class SharedData:
     TASK_NAMES = ("line", "imu", "straight", "turn")
 
     def __init__(self):
-        # Absolute map position in metres, populated when GPS starts.
+        # Launch frame in metres: +x forward, +y left.
         self.x_m = 0.0
         self.y_m = 0.0
         self.heading_rad = 0.0
