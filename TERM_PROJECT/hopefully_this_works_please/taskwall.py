@@ -117,8 +117,12 @@ class TaskWall:
 
         self.queue_overflow_seen = self.event_queue.overflow_count
         # Mirror a consumer clearing the shared latch.
+        # A release can occur while SwitchDriver's interrupt is debouncing.
+        if self.switch_pins:
+            self.wall_pressed = any(pin.value() == 0 for pin in self.switch_pins)
         if self.shared is not None:
             self.wall = self.shared.wall
+            self.shared.wall_pressed = self.wall_pressed
         return self.wall
 
     def stop(self):

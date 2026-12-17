@@ -7,7 +7,8 @@ from taskline import line_settings
 
 class Course:
     def __init__(self, checkpoints, shared, tasks, radius_mm, straight_error_mm,
-                 handoff_timeout_ms, wall_distance_mm, wall_speed_rad_s):
+                 handoff_timeout_ms, wall_distance_mm, wall_speed_rad_s,
+                 map_y_sign=1):
         self.checkpoints = checkpoints
         self.shared = shared
         self.tasks = tasks
@@ -16,7 +17,7 @@ class Course:
         self.handoff_timeout_ms = handoff_timeout_ms
         self.wall_distance_mm = wall_distance_mm
         self.wall_speed_rad_s = wall_speed_rad_s
-        self.origin = checkpoints[0][1]
+        self.map_y_sign = map_y_sign
         self.running = False
         self.active = None
 
@@ -57,8 +58,8 @@ class Course:
         self.running = False
 
     def _delta_mm(self, point):
-        return (point[0] - self.origin[0] - self.shared.x_m * 1000,
-                point[1] - self.origin[1] - self.shared.y_m * 1000)
+        return (point[0] - self.shared.x_m * 1000,
+                point[1] - self.shared.y_m * 1000)
 
     def _near(self, point):
         dx, dy = self._delta_mm(point)
@@ -86,6 +87,7 @@ class Course:
             if self._near(self.target):
                 return
             dx, dy = self._delta_mm(self.target)
+            dy *= self.map_y_sign
             heading = self.shared.heading_rad
             along = dx * cos(heading) + dy * sin(heading)
             cross = dy * cos(heading) - dx * sin(heading)

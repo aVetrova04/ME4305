@@ -63,8 +63,8 @@ class TaskIMU:
         self.cleared_start_line = False
 
     def start(self, base_speed, kp_line, max_correction,
-              lane_direction=None, gps_handoff=False):
-        """Change lanes; let the course scheduler end line follow at the GPS gate."""
+              lane_direction=None, gps_handoff=False, stop_on_acquire=False):
+        """Change lanes and follow the target line until the selected endpoint."""
         if self.running or self.line_task.running:
             raise RuntimeError("A steering task is already running")
         base_speed, kp_line, max_correction = line_settings(
@@ -80,6 +80,7 @@ class TaskIMU:
         self.go = False
         self.lane_direction = lane_direction
         self.gps_handoff = gps_handoff
+        self.stop_on_acquire = stop_on_acquire
         self.base_speed = base_speed
         self.kp_line = kp_line
         self.max_line_correction = max_correction
@@ -245,7 +246,8 @@ class TaskIMU:
 
                                 # A white gap and lateral travel distinguish
                                 # the stop bar from the starting line.
-                                if (not self.gps_handoff and self.running and
+                                if (not self.gps_handoff and not self.stop_on_acquire and
+                                        self.running and
                                         self.state in (self.TURN_BACK,
                                                        self.FOLLOW_TARGET) and
                                         self.cleared_start_line and
@@ -260,10 +262,12 @@ class TaskIMU:
                             self.bar_count += 1
                         else:
                             self.bar_count = 0
-                        if not self.gps_handoff and self.bar_count >= self.BAR_CONFIRM_SAMPLES:
-                            self.stop("stop_bar")
-                        elif not self.line_task.running:
+                        if not self.line_task.running:
                             self.stop("target_line_lost")
+                        elif self.stop_on_acquire:
+                            self.stop("target_acquired")
+                        elif not self.gps_handoff and self.bar_count >= self.BAR_CONFIRM_SAMPLES:
+                            self.stop("stop_bar")
                         elif (not self.gps_handoff and
                               ticks_diff(now, self.target_start_ms) > self.TARGET_TIMEOUT_MS):
                             self.stop("stop_bar_timeout")

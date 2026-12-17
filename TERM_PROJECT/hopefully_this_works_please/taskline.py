@@ -11,17 +11,20 @@ def line_settings(base_speed, kp_line, max_correction):
 
 
 class TaskLine:
-    """Outer P controller and optional finite, buffered line data capture."""
+    """Centroid steering with optional IMU yaw damping and data capture."""
 
     MAX_SAMPLES = 1500        # 20 ms task period gives about 30 seconds
     NO_LINE = 1000000.0      # sent as a blank field in the CSV output
 
-    def __init__(self, sensor, left_data, right_data, config, shared=None):
+    def __init__(self, sensor, left_data, right_data, config, shared=None,
+                 imu=None, yaw_damping=0.0):
         self.sensor = sensor
         self.left_data = left_data
         self.right_data = right_data
         self.config = config
         self.shared = shared
+        self.imu = imu
+        self.yaw_damping = yaw_damping
         self.go = False
 
         self.running = False
@@ -118,6 +121,11 @@ class TaskLine:
                         self.stop("line_lost")
                     else:
                         correction = -self.kp_line * centroid
+                        if self.imu is not None and self.yaw_damping:
+                            yaw_rate = self.imu.yaw_rate_rad_s()
+                            if not isfinite(yaw_rate):
+                                raise ValueError("Invalid IMU yaw rate during line follow")
+                            correction -= self.yaw_damping * yaw_rate
                         correction = max(-self.max_correction,
                                          min(self.max_correction, correction))
 

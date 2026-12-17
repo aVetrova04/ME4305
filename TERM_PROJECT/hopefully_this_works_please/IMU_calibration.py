@@ -109,7 +109,7 @@ def initialize_imu(
     Initialize the BNO055 and restore a valid profile, or calibrate
     and save a fresh one. Call before starting scheduled tasks.
     """
-    from BNO055 import BNO055
+    from IMUDriver import BNO055
 
     imu = BNO055(
         i2c,
