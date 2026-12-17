@@ -5,6 +5,9 @@ from ClosedLoop import ClosedLoop
 
 TICKS_PER_WHEEL_REVOLUTION = 1440
 MOTOR_PERIOD_MS = 10
+ENCODER_FILTER_MS = 45
+LOW_SPEED_RAD_S = 0.8
+OBSERVER_SPEED_RAD_S = 1.5
 
 class MotorData:
     """Shared request, status, and command data for one motor."""
@@ -102,6 +105,8 @@ class TaskMotor:
         self.next_sample_us = 0
         self.next_trial_us = 0
         self.closed_loop_enabled = False
+        self.filtered_speed_rad_s = 0.0
+        self.feedback_sample_us = None
         self.timing_active = False
         self.previous_start_us = None
         self.timing_samples = 0
@@ -119,6 +124,8 @@ class TaskMotor:
         self.controller.reset()
         self.shared.measured_speed_rad_s = 0.0
         self.shared.estimated_speed_rad_s = 0.0
+        self.filtered_speed_rad_s = 0.0
+        self.feedback_sample_us = None
 
     def start_timing(self):
         """Start fresh timing measurements for this trial."""
@@ -164,7 +171,7 @@ class TaskMotor:
         }
 
     def velocity_control(self):
-        """Use the current observer estimate as PI feedback at 10 ms."""
+        """Update wheel feedback and apply a PI command."""
 
         now_us = ticks_us()
         deadline = self.shared.run_deadline_us
@@ -180,6 +187,13 @@ class TaskMotor:
         )
         displacement_rad = self.observer.get_displacement_rad()
         self.shared.estimated_speed_rad_s = self.observer.get_velocity_rad_s()
+        dt_us = MOTOR_PERIOD_MS * 1000
+        if self.feedback_sample_us is not None:
+            dt_us = max(1, ticks_diff(now_us, self.feedback_sample_us))
+        self.feedback_sample_us = now_us
+        alpha = dt_us / (ENCODER_FILTER_MS * 1000 + dt_us)
+        measured = self.shared.measured_speed_rad_s
+        self.filtered_speed_rad_s += alpha * (measured - self.filtered_speed_rad_s)
 
         # Use the current estimate, then advance the observer after applying voltage.
         requested = self.shared.velocity_setpoint
@@ -194,15 +208,19 @@ class TaskMotor:
         else:
             self.controller.set_kp(self.shared.kp)
             v_min, v_max = self.shared.v_min, self.shared.v_max
+            feedback = self.shared.estimated_speed_rad_s
             if self.shared.drive_in_request_direction:
                 # Clamp in the PI so its anti-windup uses the applied limits.
                 if requested < 0.0:
                     v_min, v_max = min(0.0, v_min), min(0.0, v_max)
                 else:
                     v_min, v_max = max(0.0, v_min), max(0.0, v_max)
+                blend = (abs(requested) - LOW_SPEED_RAD_S) / (OBSERVER_SPEED_RAD_S - LOW_SPEED_RAD_S)
+                blend = min(1.0, max(0.0, blend))
+                feedback = self.filtered_speed_rad_s + blend * (feedback - self.filtered_speed_rad_s)
             self.controller.set_lim(v_min, v_max)
             self.controller.set_vel(requested)
-            voltage_V = self.controller.update(self.shared.estimated_speed_rad_s)
+            voltage_V = self.controller.update(feedback)
             if not self.closed_loop_enabled:
                 self.motor.enable()
                 self.closed_loop_enabled = True
@@ -354,6 +372,8 @@ class TaskMotor:
         self.closed_loop_enabled = False
         self.timing_active = False
         self.shared.velocity_setpoint = 0.0
+        self.filtered_speed_rad_s = 0.0
+        self.feedback_sample_us = None
         self.shared.brake_at_zero = False
         self.shared.drive_in_request_direction = False
         self.shared.limited_voltage_V = 0.0

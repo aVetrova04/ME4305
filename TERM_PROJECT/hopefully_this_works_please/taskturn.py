@@ -6,7 +6,7 @@ wheel speed and negative right wheel speed.
 """
 
 import math
-from time import ticks_ms, ticks_diff
+from time import ticks_ms, ticks_diff, ticks_add
 
 
 class TaskTurn:
@@ -22,6 +22,10 @@ class TaskTurn:
     SETTLE_WHEEL_SPEED_RAD_S = 0.45
     SETTLE_TIME_MS = 180
     BRAKE_LOOKAHEAD_S = 0.10
+    TRIM_ZONE_RAD = math.radians(6.0)
+    TRIM_SPEED_RAD_S = 0.85
+    TRIM_PULSE_MS = 100
+    TRIM_BRAKE_MS = 180
     KP_TURN = 6.0
     KD_TURN = 0.50
     MIN_TURN_COMMAND_RAD_S = 0.45
@@ -99,6 +103,8 @@ class TaskTurn:
         if self.timeout_ms <= 0:
             raise ValueError("Turn timeout must be positive")
         self.settle_started_ms = None
+        self.trim_started_ms = None
+        self.trim_brake_until_ms = None
         self.error = None
         self.stop_reason = None
         self.completed = False
@@ -123,6 +129,25 @@ class TaskTurn:
 
         self.left_data.velocity_setpoint = command
         self.right_data.velocity_setpoint = -command
+
+    def _trim_command(self, now, heading_error, wheel_speed, yaw_rate, brake):
+        """Give stiction one bounded pulse, then let the chassis stop."""
+        if self.trim_started_ms is not None:
+            if brake or ticks_diff(now, self.trim_started_ms) >= self.TRIM_PULSE_MS:
+                self.trim_started_ms = None
+                self.trim_brake_until_ms = ticks_add(now, self.TRIM_BRAKE_MS)
+        elif not brake and self.trim_brake_until_ms is None:
+            if (wheel_speed <= self.SETTLE_WHEEL_SPEED_RAD_S and
+                    abs(yaw_rate) <= self.SETTLE_YAW_RATE_RAD_S):
+                self.trim_started_ms = now
+        if self.trim_brake_until_ms is not None:
+            if ticks_diff(now, self.trim_brake_until_ms) >= 0:
+                self.trim_brake_until_ms = None
+            return 0.0
+        if self.trim_started_ms is None:
+            return 0.0
+        speed = min(self.TRIM_SPEED_RAD_S, self.max_wheel_speed_rad_s)
+        return speed if heading_error > 0 else -speed
 
     def _release(self):
         self.go = False
@@ -188,11 +213,23 @@ class TaskTurn:
             in_tolerance = abs(heading_error) <= self.ANGLE_TOLERANCE_RAD
             approaching = heading_error * yaw_rate > 0
             brake_early = approaching and abs(heading_error) <= abs(yaw_rate) * self.BRAKE_LOOKAHEAD_S
-            if in_tolerance or brake_early:
+            wheel_speed = max(abs(self.left_data.measured_speed_rad_s),
+                              abs(self.right_data.measured_speed_rad_s))
+            reversing = heading_error * yaw_rate < 0 and abs(yaw_rate) > self.SETTLE_YAW_RATE_RAD_S
+            brake = in_tolerance or brake_early or reversing
+            trim = (abs(heading_error) <= self.TRIM_ZONE_RAD or
+                    self.trim_started_ms is not None or self.trim_brake_until_ms is not None)
+            if trim:
+                command = self._trim_command(now, heading_error, wheel_speed, yaw_rate, brake)
+                self.left_data.velocity_setpoint = command
+                self.right_data.velocity_setpoint = -command
+            elif brake:
                 self.left_data.velocity_setpoint = 0.0
                 self.right_data.velocity_setpoint = 0.0
-                wheel_speed = max(abs(self.left_data.measured_speed_rad_s),
-                                  abs(self.right_data.measured_speed_rad_s))
+            else:
+                self._write_turn_command(heading_error, yaw_rate)
+
+            if in_tolerance:
                 if (in_tolerance and abs(yaw_rate) <= self.SETTLE_YAW_RATE_RAD_S
                         and wheel_speed <= self.SETTLE_WHEEL_SPEED_RAD_S):
                     if self.settle_started_ms is None:
@@ -203,8 +240,6 @@ class TaskTurn:
                     self.settle_started_ms = None
             else:
                 self.settle_started_ms = None
-                self._write_turn_command(heading_error, yaw_rate)
-                self.state = self.S_TURN
         except Exception as exc:
             self._fail(exc)
         return self.state

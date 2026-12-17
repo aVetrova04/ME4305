@@ -5,22 +5,29 @@ from time import ticks_add, ticks_diff, ticks_ms
 import gc
 
 
+# PC12 has passed the sensor-only check. Use "wall_sensor" to repeat it.
+GPS_TEST = "wall"
+
+
 def _boot_heap(stage):
     gc.collect()
     if hasattr(gc, "mem_free"):
         print("GPS boot", stage, "heap free", gc.mem_free())
 
 
-# Compile the larger navigation modules before loading the other drivers.
-_boot_heap("before taskstraight")
-from taskstraight import TaskStraight
+# Compile behavior modules before the IMU and motor objects occupy the heap.
+if GPS_TEST in ("straight", "wall"):
+    _boot_heap("before taskstraight")
+    from taskstraight import TaskStraight
+if GPS_TEST in ("turn", "wall"):
+    _boot_heap("before taskturn")
+    from taskturn import TaskTurn
+    _boot_heap("taskturn loaded")
 _boot_heap("before GPS")
 from GPS import GPS, GPS_PERIOD_MS, MAP_ORIGIN_MM
 _boot_heap("navigation loaded")
 
 
-# Select one GPS behavior per reset. "wheels" and "imu_signs" are bench checks.
-GPS_TEST = "turn"
 MAP_Y_SIGN = 1                 # +1 when physical left from launch increases map Y
 IMU_HEADING_SIGN = -1          # Convert BNO055 clockwise Euler heading to CCW.
 IMU_YAW_RATE_SIGN = 1          # Confirm yaw rate is positive during a physical CCW turn
@@ -29,7 +36,7 @@ LINE_SETTINGS = {"base_speed": 2.5, "kp_line": 0.12, "max_correction": 1.2}
 LINE_YAW_DAMPING = 0.35
 START_X, START_Y = MAP_ORIGIN_MM
 TRAVEL_TARGET_MM = (START_X + 80, START_Y)
-TURN_TEST_ANGLES_DEG = (90, 0, 0, 0)
+TURN_TEST_ANGLES_DEG = (15, -15, 45, -45, 90, -90)
 TURN_TEST_ANGLE_DEG = None     # Set one angle for a single turn. Positive is CW.
 TURN_TEST_SIGN = -1            # Convert test input (CW positive) to CCW-positive heading.
 GPS_TEST_ROUTES = {
@@ -182,12 +189,68 @@ def _report_straight(straight, gps):
               (straight.gps_endpoint_error_mm, straight.allowable_error_mm))
 
 
+def _make_wall(shared):
+    from taskwall import TaskWall, WallEventQueue
+    from SwitchDriver import SwitchDriver
+
+    pins = tuple(Pin(pin, Pin.IN, Pin.PULL_UP) for pin in WALL_SWITCH_PIN_IDS)
+    queue = WallEventQueue()
+    return TaskWall(SwitchDriver(queue, pins), queue, shared, pins)
+
+
+def _check_wall_sensor(shared):
+    wall = _make_wall(shared)
+    try:
+        print("PC12 sensor test. Release the bumper, then press and release B1.")
+        wait_for_b1(Switch())
+        wall.update()
+        if shared.wall_pressed:
+            print("Wall sensor FAIL bumper held at start")
+            return
+        wall.clear()
+        count = shared.wall_event_count
+        deadline = ticks_add(ticks_ms(), 30_000)
+        for _ in range(2):
+            print("Press and hold PC12 until PuTTY reports the press, then release.")
+            saw_press = False
+            while ticks_diff(deadline, ticks_ms()) > 0:
+                wall.update()
+                if wall.queue_overflow_seen or shared.wall_event_count > count + 1:
+                    print("Wall sensor FAIL extra PC12 events")
+                    return
+                if (not saw_press and shared.wall_pressed and shared.wall
+                        and shared.wall_last_switch == 12 and shared.wall_event_count == count + 1):
+                    print("PC12 press: wall_pressed=1 wall=1 count=%d" % shared.wall_event_count)
+                    saw_press = True
+                if saw_press and not shared.wall_pressed:
+                    if not shared.wall or shared.wall_event_count != count + 1:
+                        print("Wall sensor FAIL contact did not stay latched")
+                        return
+                    print("PC12 release: wall_pressed=0 wall=1 count=%d" % shared.wall_event_count)
+                    wall.clear()
+                    print("PC12 acknowledged: wall=%d" % shared.wall)
+                    count = shared.wall_event_count
+                    break
+                delay(WALL_TASK_PERIOD_MS)
+            else:
+                print("Wall sensor FAIL timed out waiting for PC12 press and release")
+                return
+        print("Wall sensor PASS")
+    finally:
+        wall.stop()
+
+
 def main():
     Pin(Pin.cpu.C6, Pin.OUT_PP, value=0)
     Pin(Pin.cpu.C7, Pin.OUT_PP, value=0)
 
     if GPS_TEST == "wheels":
         _check_raised_wheels(*_motor_hardware())
+        return
+    if GPS_TEST == "wall_sensor":
+        from share import SharedData
+
+        _check_wall_sensor(SharedData())
         return
     if GPS_TEST != "imu_signs" and GPS_TEST not in GPS_TEST_ROUTES:
         raise ValueError("Unknown GPS test " + GPS_TEST)
@@ -212,8 +275,6 @@ def main():
     from taskmotor import MotorData, TaskMotor, MOTOR_PERIOD_MS, TICKS_PER_WHEEL_REVOLUTION
     _boot_heap("motor task loaded")
     from observer import Observer, OBSERVER_PERIOD_MS
-    from taskwall import TaskWall, WallEventQueue
-    from SwitchDriver import SwitchDriver
     from share import SharedData
     _boot_heap("drivers loaded")
 
@@ -247,10 +308,7 @@ def main():
     turn = None
     turn_results = []
 
-    bumper_pins = tuple(Pin(pin, Pin.IN, Pin.PULL_UP) for pin in WALL_SWITCH_PIN_IDS)
-    bumper_events = WallEventQueue()
-    switch_driver = SwitchDriver(bumper_events, bumper_pins)
-    wall = TaskWall(switch_driver, bumper_events, shared, bumper_pins)
+    wall = _make_wall(shared)
     wall_led = LED(1) if GPS_TEST == "wall" else None
 
     left_steps = left_motor_task.taskmotor_gen_fcn()
@@ -268,8 +326,6 @@ def main():
             behaviors["straight"] = straight
             jobs.append([STEERING_PERIOD_MS, 0, straight.taskstraight_gen_fcn()])
         if GPS_TEST in ("turn", "wall"):
-            from taskturn import TaskTurn
-
             turn = TaskTurn(imu, left_data, right_data, shared)
             behaviors["turn"] = turn
             jobs.append([STEERING_PERIOD_MS, 0, turn.taskturn_gen_fcn()])
@@ -345,9 +401,11 @@ def main():
         print("%s %s at (%.1f, %.1f) mm" % (event, action, x_mm, y_mm))
     if straight is not None:
         _report_straight(straight, gps)
-    if GPS_TEST == "turn":
+    if GPS_TEST in ("turn", "wall"):
         from math import degrees
 
+        if GPS_TEST == "wall" and turn.completed:
+            turn_results.append((turn.desired_angle_deg, turn.turn_progress_rad))
         for requested, progress in turn_results:
             requested *= TURN_TEST_SIGN
             actual = TURN_TEST_SIGN * degrees(progress)

@@ -23,7 +23,7 @@ class GPS:
     WALL_STOP_MS = 120
     WALL_BACKUP_MM = 100
     WALL_BACKUP_ERROR_MM = 5
-    WALL_TURN_DEG = 90
+    WALL_TURN_DEG = 90  # Internal CCW-positive convention. Operator display: -90 CW-positive.
 
     def __init__(self, imu, left_encoder, right_encoder, shared,
                  waypoints=(), wheel_radius_m=DEFAULT_WHEEL_RADIUS_M,
@@ -220,7 +220,8 @@ class GPS:
         self.shared.clear_wall_flag()
 
     def _service_recovery(self, now):
-        self.shared.clear_wall_flag()
+        if self.shared.wall:
+            raise RuntimeError("Bumper pressed again during wall recovery")
         if self.recovery == "brake":
             if ticks_diff(now, self.phase_ms) >= self.WALL_STOP_MS:
                 heading = self.shared.heading_rad
@@ -236,6 +237,8 @@ class GPS:
                 self.recovery = "backup"
         elif self._motion_done(now):
             if self.recovery == "backup":
+                if self.shared.wall_pressed:
+                    raise RuntimeError("Bumper still pressed after backup. Turn cancelled")
                 self._request("turn", {"desired_angle_deg": self.WALL_TURN_DEG}, now)
                 self.recovery = "turn"
             else:

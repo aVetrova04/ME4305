@@ -71,7 +71,7 @@ class TaskWall:
         self.last_switch_id = None
         self.last_event = None
         self.queue_overflow_seen = 0
-        self._initial_level_scan = True
+        self._released_samples = {pin.pin(): 2 for pin in self.switch_pins}
         self._debounce_generator = self.switch_driver.run()
 
     def clear(self):
@@ -84,6 +84,10 @@ class TaskWall:
         event = int(event)
         pressed = (event & 0x10) == 0
         switch_id = event & 0x0F
+        if pressed and switch_id in self._released_samples:
+            if self._released_samples[switch_id] < 2:
+                return
+            self._released_samples[switch_id] = 0
         self.last_event = event
         self.last_switch_id = switch_id
         self.wall_pressed = pressed
@@ -102,13 +106,6 @@ class TaskWall:
         """Advance debounce logic once and process all queued edge events."""
         next(self._debounce_generator)
 
-        # Scan once for a bumper already held when interrupts were attached.
-        if self._initial_level_scan:
-            self._initial_level_scan = False
-            for pin in self.switch_pins:
-                if pin.value() == 0:
-                    self._record_event(pin.pin())
-
         while True:
             event = self.event_queue.get_nowait()
             if event is None:
@@ -116,10 +113,18 @@ class TaskWall:
             self._record_event(event)
 
         self.queue_overflow_seen = self.event_queue.overflow_count
-        # Mirror a consumer clearing the shared latch.
-        # A release can occur while SwitchDriver's interrupt is debouncing.
+        # Reconcile levels while the edge interrupt is masked. Require two
+        # released polls before the same switch can latch another press.
         if self.switch_pins:
-            self.wall_pressed = any(pin.value() == 0 for pin in self.switch_pins)
+            self.wall_pressed = False
+            for pin in self.switch_pins:
+                switch_id = pin.pin()
+                if pin.value() == 0:
+                    self.wall_pressed = True
+                    self._record_event(switch_id)
+                    self._released_samples[switch_id] = 0
+                else:
+                    self._released_samples[switch_id] = min(2, self._released_samples[switch_id] + 1)
         if self.shared is not None:
             self.wall = self.shared.wall
             self.shared.wall_pressed = self.wall_pressed
